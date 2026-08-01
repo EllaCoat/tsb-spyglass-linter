@@ -13,11 +13,6 @@ export interface Inputs {
 	/** Absolute path of the candidate `write-baseline-candidate` writes. */
 	candidatePath: string
 	mode: Mode
-	/**
-	 * Waives both comparisons against the size the baseline recorded — the shrink threshold and
-	 * the unanalyzed-file allowance. Only ever true in `write-baseline-candidate` mode.
-	 */
-	allowCorpusShrink: boolean
 	/** Absolute path, or `undefined` to let the engine's platform default apply. */
 	cacheRoot: string | undefined
 	/** Absolute path, or `undefined` when no machine-readable report was requested. */
@@ -48,21 +43,6 @@ export function readInputs(argv: readonly string[], env: NodeJS.ProcessEnv): Inp
 		throw new InputError(`mode must be one of ${MODES.join(', ')}, got "${mode}"`)
 	}
 
-	const allowCorpusShrink = readBoolean('allow-corpus-shrink', read('allow-corpus-shrink', 'false'))
-	// Rejected outside candidate mode rather than ignored there, because a waiver that lives in a
-	// `check` workflow is a permanent one: it would keep passing a corpus that quietly stopped
-	// being found, run after run, with nobody looking. In `write-baseline-candidate` the waiver
-	// produces a proposal that a person reads before it becomes the baseline, which is the review
-	// step the other modes do not have. A legitimate shrink is therefore handled by regenerating
-	// the baseline once, not by leaving the check switched off.
-	if (allowCorpusShrink && mode !== 'write-baseline-candidate') {
-		throw new InputError(
-			'allow-corpus-shrink is only accepted with mode: write-baseline-candidate. Regenerate '
-				+ 'the baseline there, review the candidate, adopt it, and check runs against the new '
-				+ 'size with the guard intact',
-		)
-	}
-
 	const projectRoot = path.resolve(read('project-root', '.'))
 	const baselinePath = path.resolve(
 		projectRoot,
@@ -76,28 +56,11 @@ export function readInputs(argv: readonly string[], env: NodeJS.ProcessEnv): Inp
 		baselinePath,
 		candidatePath: candidatePathFor(baselinePath),
 		mode,
-		allowCorpusShrink,
 		cacheRoot: cacheRoot === '' ? undefined : path.resolve(cacheRoot),
 		// Resolved against the working directory rather than the project root: the report is an
 		// artifact of the run, not part of the corpus.
 		jsonReportPath: jsonReport === '' ? undefined : path.resolve(jsonReport),
 	}
-}
-
-/**
- * Only `true` and `false` are accepted. A typo in a waiver has to be an error rather than a quiet
- * `false`, and — worse — a permissive reading like "any non-empty string is true" would turn one
- * into a quiet `true`.
- */
-function readBoolean(name: string, value: string): boolean {
-	const normalized = value.toLowerCase()
-	if (normalized === '' || normalized === 'false') {
-		return false
-	}
-	if (normalized === 'true') {
-		return true
-	}
-	throw new InputError(`${name} must be true or false, got "${value}"`)
 }
 
 /**

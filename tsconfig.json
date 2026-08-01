@@ -18,10 +18,13 @@
 		// esbuild produces the shipped bundle; tsc is only here to type-check.
 		"noEmit": true,
 
-		// For the test files alone. They are run by Node's test runner straight from source, and
-		// Node's type stripping erases annotations without rewriting specifiers — a `.js` extension
-		// there would be resolved literally and not found. The sources that make up the bundle keep
-		// writing `.js`, which is what `NodeNext` and esbuild both expect.
+		// Node's test runner runs the test files straight from source, and its type stripping erases
+		// annotations without rewriting specifiers. So the rule is about what reaches a resolver at
+		// runtime, not about which file it is written in: a *runtime* import inside a test, or
+		// inside a module a test loads, spells the extension `.ts`, because `.js` would be looked
+		// for under that exact name and not found. Type-only imports are erased before any resolver
+		// sees them and keep writing `.js`, which is what `NodeNext` and esbuild expect, as does
+		// every other import in the repository.
 		"allowImportingTsExtensions": true,
 
 		// The engine is a submodule rather than a dependency, so its types are resolved from the

@@ -136,19 +136,18 @@ export async function run(
 	const baseline = resolveBaseline(inputs, problems, notes)
 	const comparison = compareToBaseline(fingerprinted, baseline)
 
-	problems.push(
-		...corpusSizeProblems(analysis.result, baseline, inputs.allowCorpusShrink, notes),
-	)
+	problems.push(...emptyCorpusProblems(analysis.result))
 	if (checkerFailedFiles > 0) {
 		notes.push(
 			`${checkerFailedFiles} file(s) had a checker failure; their diagnostics are partial and `
 				+ 'were not recorded in a baseline candidate.',
 		)
 	}
-	// Independent of the allowance, and that is the point of it. The allowance is a single number
-	// that a configuration file already consumes on most corpora, so a file that went unchecked for
-	// any other reason fits inside it without being mentioned anywhere. This note is what makes the
-	// remainder visible while the verdict stays unchanged.
+	// A configuration file going unanalyzed is what a healthy run of a project that has one reports,
+	// every time, so the count on its own says nothing. Separating the rest of the reasons out is
+	// what makes a file that went unchecked for a reason worth reading about visible at all — while
+	// the verdict stays unchanged, because an unanalyzed file is something to report, not something
+	// to fail on.
 	const unexpectedUnanalyzed = coverage.unanalyzed.filter((file) => file.reason !== 'config-file')
 	if (unexpectedUnanalyzed.length > 0) {
 		notes.push(
@@ -171,7 +170,7 @@ export async function run(
 	emitAnnotations(reporter, inputs, env, findings, comparison)
 
 	if (inputs.mode === 'write-baseline-candidate') {
-		writeCandidate({ inputs, analysis, fingerprinted, problems, notes })
+		writeCandidate({ inputs, fingerprinted, problems, notes })
 	}
 
 	reporter.log('')
@@ -352,82 +351,32 @@ async function attemptAsync(
 }
 
 /**
- * How much of the previously analyzed corpus has to still be there. A pack legitimately loses
- * files, but losing half of them between two runs is far more likely to be a broken analysis than
- * a deliberate deletion — and a run that stopped seeing files reports fewer errors, not more, so
- * nothing else in this action would notice.
- */
-const MIN_RETAINED_CORPUS_FRACTION = 0.5
-
-/**
- * Decides whether the analysis covered enough of the corpus for its silence to mean anything.
+ * Whether the analysis covered anything at all, which is the precondition for its silence to mean
+ * something.
  *
- * `analyzedFiles === 0` is checked on its own, unconditionally, and not through the difference
- * `totalFiles - analyzedFiles`: when the corpus walk itself comes back empty both numbers are
- * zero, the difference is zero too, and every threshold expressed as a difference passes. That is
- * not hypothetical — omitting the `FileWatcher` from `ready()` produces exactly that state, with
+ * The count is checked on its own, and deliberately not through the difference
+ * `totalFiles - analyzedFiles`: when the corpus walk itself comes back empty both numbers are zero,
+ * the difference is zero too, and every threshold expressed as a difference passes. That is not
+ * hypothetical — omitting the `FileWatcher` from `ready()` produces exactly that state, with
  * `cancelled: false` and no diagnostics, which is indistinguishable from a clean corpus unless the
  * count itself is the thing being checked.
+ *
+ * Nothing here consults the baseline. A comparison against the size the baseline recorded used to
+ * sit beside this one, and it went with the section it read: a repository shrinks its corpus by
+ * half on purpose often enough, and the failure that produced sent people to regenerate the
+ * baseline rather than to look at anything. Losing the corpus entirely is not something anyone does
+ * on purpose, and that is the case still checked.
  */
-function corpusSizeProblems(
-	result: AnalysisRun['result'],
-	baseline: Baseline | undefined,
-	allowShrink: boolean,
-	notes: string[],
-): string[] {
-	if (result.analyzedFiles === 0) {
-		// Not waivable by `allow-corpus-shrink`: that input says how much smaller a corpus may
-		// legitimately get, and no corpus legitimately gets to nothing.
-		return [
-			`no files were analyzed (the corpus walk found ${result.totalFiles}); the project root `
-				+ 'may be wrong, the files may all be excluded, or the analysis may not have run at '
-				+ 'all — a run that checked nothing cannot report that nothing is wrong',
-		]
+function emptyCorpusProblems(result: AnalysisRun['result']): string[] {
+	if (result.analyzedFiles > 0) {
+		return []
 	}
-
-	const problems: string[] = []
-	if (!baseline) {
-		return problems
-	}
-
-	// Both comparisons below are against numbers the baseline recorded, and both are waived
-	// together. Waiving only one would leave the other as a trap of the same shape: a failure whose
-	// advice is to regenerate the baseline, in a mode where regenerating hits the same check and
-	// produces nothing. The waiver is an input rather than something candidate mode implies, so
-	// that a broken run in that mode still fails by default instead of quietly writing the baseline
-	// that legitimizes it.
-	const waive = (message: string, advice: string) => {
-		if (allowShrink) {
-			notes.push(`${message}; accepted because allow-corpus-shrink is set.`)
-		} else {
-			problems.push(`${message}; ${advice}`)
-		}
-	}
-
-	const unanalyzedFiles = result.totalFiles - result.analyzedFiles
-	if (unanalyzedFiles > baseline.corpus.unanalyzedFilesAllowance) {
-		waive(
-			`${unanalyzedFiles} files were not analyzed, but the baseline allows only `
-				+ `${baseline.corpus.unanalyzedFilesAllowance}; errors in the missing files cannot `
-				+ 'be reported',
-			REGENERATION_ADVICE,
-		)
-	}
-
-	const recorded = baseline.corpus.analyzedFiles
-	if (result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
-		waive(
-			`only ${result.analyzedFiles} files were analyzed, against ${recorded} when the `
-				+ 'baseline was recorded',
-			REGENERATION_ADVICE,
-		)
-	}
-	return problems
+	return [
+		`no files were analyzed (the corpus walk found ${result.totalFiles}); the project root `
+			+ 'may be wrong, the files may all be excluded, or the analysis may not have run at '
+			+ 'all — a run that checked nothing cannot report that nothing is wrong',
+	]
 }
-
-const REGENERATION_ADVICE =
-	'if the corpus really did change that much, re-run with mode: write-baseline-candidate and '
-	+ 'allow-corpus-shrink: true, review the candidate, and adopt it as the baseline'
 
 function resolveBaseline(
 	inputs: Inputs,
@@ -518,7 +467,6 @@ function emitAnnotations(
 
 interface WriteCandidateOptions {
 	inputs: Inputs
-	analysis: AnalysisRun
 	fingerprinted: readonly Fingerprinted[]
 	/** Appended to when the candidate cannot be produced, which fails the run. */
 	problems: string[]
@@ -526,7 +474,7 @@ interface WriteCandidateOptions {
 }
 
 function writeCandidate(options: WriteCandidateOptions): void {
-	const { inputs, analysis, fingerprinted, problems, notes } = options
+	const { inputs, fingerprinted, problems, notes } = options
 	if (problems.length > 0) {
 		notes.push('No candidate was written: the run did not produce a usable result.')
 		return
@@ -537,8 +485,6 @@ function writeCandidate(options: WriteCandidateOptions): void {
 	const recordable = fingerprinted.filter((f) => f.finding.checkOutcome !== 'failed')
 	const baseline = buildBaseline({
 		errors: recordable,
-		totalFiles: analysis.result.totalFiles,
-		analyzedFiles: analysis.result.analyzedFiles,
 		engineSha: __ENGINE_SHA__,
 		now: new Date(),
 	})

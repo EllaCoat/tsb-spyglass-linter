@@ -25,10 +25,6 @@ inputs:
     description: 'check = compare against the baseline and fail on new errors. write-baseline-candidate = emit a candidate file and never fail on diagnostics. shadow = report everything but never fail on diagnostics. All three still fail on an infrastructure problem, such as an analysis that covered no files.'
     required: false
     default: 'check'
-  allow-corpus-shrink:
-    description: 'Accept a corpus that no longer matches the size the baseline recorded, either because far fewer files were analyzed or because more of them were skipped. Only accepted with mode = write-baseline-candidate, whose output a person reviews before it becomes the baseline; in check it would be a standing waiver for a corpus that quietly stopped being found.'
-    required: false
-    default: 'false'
   cache-root:
     description: 'Directory for the engine cache (vanilla data downloads and symbol tables). Defaults to the platform cache directory.'
     required: false

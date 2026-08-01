@@ -1,18 +1,78 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Fingerprinted } from './fingerprint.js'
-import { FINGERPRINT_VERSION } from './fingerprint.js'
-
-/** Bump when the shape of the file changes in a way an older reader cannot handle. */
-export const BASELINE_SCHEMA_VERSION = 1
+// `.ts` on this line and `.js` on the one above, which is not a slip. This module has unit tests
+// that Node runs from source, and type stripping erases annotations without rewriting specifiers:
+// a runtime import naming `./fingerprint.js` would be looked for under that exact name and not
+// found. The type-only import never reaches a resolver at all, so it keeps the extension the rest
+// of the repository writes.
+import { FINGERPRINT_VERSION } from './fingerprint.ts'
 
 /**
- * Ceilings for the numbers read out of a baseline. They are not limits anyone should reach — the
- * corpus this was built for has ~2000 files and 14 recorded errors — but a bound that a plausible
- * file cannot cross, so that a corrupted or hand-edited number is rejected instead of silently
- * becoming a budget large enough to accept the entire corpus.
+ * Bump when the shape of the file changes in a way an older reader cannot handle.
+ *
+ * ### Version 2 dropped the `corpus` section, and what that gave up
+ *
+ * The section recorded the size of the run the baseline came from, and fed two comparisons: this
+ * run had to analyze at least half as many files as the recorded run, and leave no more of them
+ * unanalyzed than it had. Both are gone, and so is the detection they provided. It is worth being
+ * exact about what that was, because the checks that remain do not cover it:
+ *
+ * - **A corpus that partly stopped being read.** `Project#read` turns a failed read into a warning
+ *   and an `undefined` — not an error-level line — so `EngineLog#blockingErrorCount` stays at zero
+ *   and no infrastructure failure is raised. As long as one file completes, the analyzed count is
+ *   not zero either, so the one size check that is left does not fire. The coverage breakdown
+ *   names those files, but it is a note: it does not touch the verdict.
+ * - **A corpus that partly stopped being enumerated.** An `exclude` pattern that grew too broad, or
+ *   files deleted by a bad merge, shrink the walk itself. Those files are not unanalyzed — they are
+ *   not in the list at all — so nothing reports them, in any form.
+ *
+ * So a run that reports a fraction of the diagnostics it should can now go green, at any fraction
+ * short of all of them. That is not an oversight; it is the trade. The check that would have caught
+ * it compared against numbers frozen in a file, which meant every legitimate change to the corpus
+ * produced a red run whose only remedy was to regenerate the baseline — and it put a section every
+ * adopter had to understand in front of their first run. Weighed against a failure mode nobody has
+ * observed, that was judged not to be worth its cost. The safety net kept is the categorical one: a
+ * run that analyzed nothing at all still fails.
+ *
+ * No reader for version 1 is kept. A baseline is regenerated from the corpus in a minute, and a
+ * compatibility path would mean carrying a section this action no longer has anything to do with.
  */
-const MAX_FILE_COUNT = 10_000_000
+export const BASELINE_SCHEMA_VERSION = 2
+
+/**
+ * What to do about a baseline this action cannot read, when the file is the older of the two.
+ * Nothing is wrong with it beyond its age, and the corpus it describes is right there.
+ */
+const REGENERATE_ADVICE = 'regenerate it with mode: write-baseline-candidate, review the '
+	+ 'candidate, and adopt it as the baseline'
+
+/** The same, when the reader is the older of the two. */
+const UPGRADE_ADVICE = 'update this action to a version that reads it'
+
+/**
+ * Which advice a version mismatch calls for, decided by direction rather than by the mismatch.
+ *
+ * A baseline newer than the reader is not a file to replace. Whatever wrote it knows a shape this
+ * action does not, and regenerating from here would overwrite it with an older one — quietly
+ * discarding whatever the newer version recorded, on the advice of the tool that could not read it.
+ * The two versions do move independently: a revert, a branch that has been open a while, or a
+ * workflow pinned to an older tag all put an older reader in front of a newer file, and in every one
+ * of those the thing that is behind is the action.
+ *
+ * A recorded version that is not a number at all — missing, or a string — is treated as the older
+ * case. It is not a version this action ever wrote, so there is nothing newer to preserve.
+ */
+function versionAdvice(recorded: unknown, supported: number): string {
+	return typeof recorded === 'number' && recorded > supported ? UPGRADE_ADVICE : REGENERATE_ADVICE
+}
+
+/**
+ * A ceiling for the occurrence count on an entry. Not a limit anyone should reach — the corpus this
+ * was built for has 14 recorded errors — but a bound a plausible file cannot cross, so that a
+ * corrupted or hand-edited number is rejected instead of silently becoming a budget large enough to
+ * accept every occurrence of an error the corpus has.
+ */
 const MAX_ENTRY_COUNT = 1_000_000
 
 const NOTE = 'Generated by tsb-spyglass-linter. Entries are matched by fingerprint, which covers '
@@ -43,15 +103,6 @@ export interface Baseline {
 	 */
 	engineSha: string
 	generatedAt: string
-	corpus: {
-		totalFiles: number
-		analyzedFiles: number
-		/**
-		 * How many unanalyzed files the corpus is allowed to have. A run that analyzes fewer files
-		 * than the baseline was recorded against is hiding errors rather than not having any.
-		 */
-		unanalyzedFilesAllowance: number
-	}
 	entries: BaselineEntry[]
 }
 
@@ -85,84 +136,28 @@ function validate(parsed: unknown): BaselineLoad {
 	if (!isRecord(parsed)) {
 		return { kind: 'invalid', reason: 'is not a JSON object' }
 	}
-	if (parsed['schemaVersion'] !== BASELINE_SCHEMA_VERSION) {
+	// The advice is the whole message here. A version mismatch is what every reader of a baseline
+	// from the other side of an upgrade sees, and the file itself gives no hint about which side is
+	// behind: stated as two version numbers alone, it reads as something to go and investigate.
+	const schemaVersion = parsed['schemaVersion']
+	if (schemaVersion !== BASELINE_SCHEMA_VERSION) {
 		return {
 			kind: 'invalid',
-			reason: `has schemaVersion ${JSON.stringify(parsed['schemaVersion'])}, but this action `
-				+ `reads version ${BASELINE_SCHEMA_VERSION}`,
+			reason: `has schemaVersion ${JSON.stringify(schemaVersion)}, but this action reads `
+				+ `version ${BASELINE_SCHEMA_VERSION}; `
+				+ versionAdvice(schemaVersion, BASELINE_SCHEMA_VERSION),
 		}
 	}
 	// A fingerprint recorded under different rules cannot be compared against one computed now:
 	// every entry would miss, and every known error would be reported as new. Rejecting the file
 	// makes that a diagnosable failure instead of a flood of false positives.
-	if (parsed['fingerprintVersion'] !== FINGERPRINT_VERSION) {
+	const fingerprintVersion = parsed['fingerprintVersion']
+	if (fingerprintVersion !== FINGERPRINT_VERSION) {
 		return {
 			kind: 'invalid',
-			reason:
-				`was written with fingerprint version ${JSON.stringify(parsed['fingerprintVersion'])}, `
-				+ `but this action computes version ${FINGERPRINT_VERSION}; regenerate it with `
-				+ 'mode: write-baseline-candidate',
-		}
-	}
-
-	const corpus = parsed['corpus']
-	if (!isRecord(corpus)) {
-		return { kind: 'invalid', reason: 'has no "corpus" section' }
-	}
-	// Every one of these is a threshold, and a threshold that is `NaN` disables the comparison it
-	// appears in without failing anything: `n > NaN` is false for every `n`. A negative or
-	// fractional count is nonsense the writer never produces, and an enormous one is a budget wide
-	// enough to absorb the whole corpus. None of them can be allowed through as a number.
-	const allowance = corpus['unanalyzedFilesAllowance']
-	if (!isCount(allowance, MAX_FILE_COUNT)) {
-		return {
-			kind: 'invalid',
-			reason: `has an unusable corpus.unanalyzedFilesAllowance (${describeValue(allowance)}); `
-				+ `it must be an integer between 0 and ${MAX_FILE_COUNT}`,
-		}
-	}
-	// Required, not merely validated when present. A missing `analyzedFiles` used to read as `0`,
-	// and a recorded size of zero switches the corpus-shrink comparison off entirely — the one
-	// check that notices a corpus which quietly stopped being there. Every writer of schema
-	// version 1 emits both, so there is no older shape to stay compatible with.
-	const unusableCorpusField = (field: string, value: unknown): BaselineLoad => ({
-		kind: 'invalid',
-		reason: `has an unusable corpus.${field} (${describeValue(value)}); it must be an integer `
-			+ `between 1 and ${MAX_FILE_COUNT}`,
-	})
-	const totalFiles = corpus['totalFiles']
-	if (!isCount(totalFiles, MAX_FILE_COUNT) || totalFiles < 1) {
-		return unusableCorpusField('totalFiles', totalFiles)
-	}
-	const analyzedFiles = corpus['analyzedFiles']
-	if (!isCount(analyzedFiles, MAX_FILE_COUNT) || analyzedFiles < 1) {
-		return unusableCorpusField('analyzedFiles', analyzedFiles)
-	}
-	if (analyzedFiles > totalFiles) {
-		return {
-			kind: 'invalid',
-			reason: `records more analyzed files (${describeValue(analyzedFiles)}) than total files `
-				+ `(${describeValue(totalFiles)})`,
-		}
-	}
-	// The allowance may not exceed what the recorded run actually left unanalyzed. Bounding it by
-	// `totalFiles` alone was not enough: `{ totalFiles: 1000, analyzedFiles: 1000, allowance: 1000 }`
-	// passed that test, and then accepted a run that analyzed 500 of the same 1000 files — 500
-	// unanalyzed sits inside the allowance, and 500 out of 1000 is not below the shrink threshold
-	// either, so nothing else would have caught it.
-	//
-	// An inequality rather than the writer's exact equality, because the two directions are not
-	// symmetric. A hand-tightened allowance — smaller than what was observed — only makes the check
-	// stricter, and someone narrowing it is doing the right thing. A hand-loosened one is precisely
-	// the hole above. Requiring exact equality would also reject a baseline whose allowance was
-	// deliberately narrowed, for no gain.
-	const recordedUnanalyzed = totalFiles - analyzedFiles
-	if (allowance > recordedUnanalyzed) {
-		return {
-			kind: 'invalid',
-			reason: `allows ${describeValue(allowance)} unanalyzed files, but the run it was `
-				+ `recorded from left ${recordedUnanalyzed} of ${describeValue(totalFiles)} `
-				+ 'unanalyzed; an allowance wider than that accepts files that were never checked',
+			reason: `was written with fingerprint version ${JSON.stringify(fingerprintVersion)}, but `
+				+ `this action computes version ${FINGERPRINT_VERSION}; `
+				+ versionAdvice(fingerprintVersion, FINGERPRINT_VERSION),
 		}
 	}
 
@@ -205,7 +200,6 @@ function validate(parsed: unknown): BaselineLoad {
 			fingerprintVersion: FINGERPRINT_VERSION,
 			engineSha: typeof parsed['engineSha'] === 'string' ? parsed['engineSha'] : '',
 			generatedAt: typeof parsed['generatedAt'] === 'string' ? parsed['generatedAt'] : '',
-			corpus: { totalFiles, analyzedFiles, unanalyzedFilesAllowance: allowance },
 			entries,
 		},
 	}
@@ -214,8 +208,6 @@ function validate(parsed: unknown): BaselineLoad {
 export interface BuildBaselineOptions {
 	/** Errors only: the baseline exists to suppress failures, and nothing else can fail a run. */
 	errors: readonly Fingerprinted[]
-	totalFiles: number
-	analyzedFiles: number
 	engineSha: string
 	now: Date
 }
@@ -252,11 +244,6 @@ export function buildBaseline(options: BuildBaselineOptions): Baseline {
 		fingerprintVersion: FINGERPRINT_VERSION,
 		engineSha: options.engineSha,
 		generatedAt: options.now.toISOString(),
-		corpus: {
-			totalFiles: options.totalFiles,
-			analyzedFiles: options.analyzedFiles,
-			unanalyzedFilesAllowance: options.totalFiles - options.analyzedFiles,
-		},
 		entries,
 	}
 }
