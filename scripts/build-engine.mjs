@@ -134,6 +134,19 @@ function runCapturing(command, args) {
 }
 
 /**
+ * The exit codes a compiler that ran to completion produces: TypeScript's `ExitStatus.Success` and
+ * `DiagnosticsPresent_OutputsGenerated`. A build of this engine returns 2 today, because of the
+ * diagnostics {@link classifyBuildOutput} tolerates, and would return 0 if those ever went away.
+ *
+ * The other documented codes describe a compiler that did not do the work — outputs skipped, an
+ * invalid project, a reference cycle — and each of them has to fail the build. Excluding `1` from
+ * the accepted set has a second purpose: a wrapper that catches a crashed child and reports its own
+ * numeric failure produces exactly `status: 1, signal: null`, and treating that as a normal outcome
+ * is how a killed compiler slips through.
+ */
+const EXPECTED_EXIT_STATUSES = [0, 2]
+
+/**
  * Why a `spawnSync` result is not a compiler that ran and reported, or `undefined` when it is.
  *
  * @param result A `spawnSync` return value: `{ error, signal, status }`.
@@ -150,6 +163,11 @@ export function describeAbnormalExit(result) {
 	}
 	if (typeof result.status !== 'number') {
 		return 'the compiler exited without a status code'
+	}
+	if (!EXPECTED_EXIT_STATUSES.includes(result.status)) {
+		return `the compiler exited ${result.status}, which is neither success (0) nor `
+			+ 'diagnostics-with-outputs (2); a process that crashed under a wrapper, or one that '
+			+ 'skipped its outputs, looks like this'
 	}
 	return undefined
 }
@@ -189,8 +207,16 @@ function selfCheck() {
 
 	const exits = [
 		[{ error: new Error('ENOBUFS'), status: null, signal: 'SIGTERM' }, true],
+		// The compiler watched directly: its signal is the observed one.
 		[{ status: null, signal: 'SIGKILL' }, true],
 		[{ status: null, signal: null }, true],
+		// The wrapper boundary. `pnpm exec` reports a signal-killed compiler as its own numeric
+		// failure, and this is the shape that reaches the observer — measured, not assumed. The
+		// compiler is spawned directly to avoid producing it at all; this case keeps the build
+		// failing if a wrapper is ever reintroduced.
+		[{ status: 1, signal: null }, true],
+		[{ status: 3, signal: null }, true],
+		[{ status: 137, signal: null }, true],
 		[{ status: 2, signal: null }, false],
 		[{ status: 0, signal: null }, false],
 	]
@@ -234,7 +260,21 @@ function main() {
 	// which this action uses. What those two depend on is the library compile, which the engine
 	// declares as `build:packages` — but only as a wireit node, not as an npm script, so
 	// `pnpm run build:packages` does not exist. Its command is invoked directly instead.
-	const { status, abnormal, output } = runCapturing('pnpm', ['exec', 'tsgo', '-b', 'packages'])
+	//
+	// Directly, and not through `pnpm exec`: pnpm waits on the compiler and, when the compiler dies
+	// from a signal, reports that as its own exit status 1 with no signal at all. Measured, with
+	// the real compiler killed mid-build: `pnpm exec tsgo` is observed as `status 1, signal null`,
+	// while the same kill on the binary below is observed as `status null, signal SIGKILL`. The
+	// wrapper is the whole difference between a crash that fails the build and one that looks like
+	// an ordinary failed compile. Nothing is lost by dropping it — pnpm only adds `node_modules/.bin`
+	// to `PATH`, and this is that path — and the direct run was checked to produce the same status
+	// and the same 104 diagnostics.
+	const compiler = path.join(vendor, 'node_modules', '.bin', 'tsgo')
+	if (!fs.existsSync(compiler)) {
+		console.error(`\nThe compiler is missing at ${compiler}; the install above did not complete.`)
+		process.exit(1)
+	}
+	const { status, abnormal, output } = runCapturing(compiler, ['-b', 'packages'])
 	process.stdout.write(output)
 
 	// Checked before the diagnostics and independently of them. A process that did not finish

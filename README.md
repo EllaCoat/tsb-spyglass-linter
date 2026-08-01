@@ -26,7 +26,7 @@ replaces was bypassed in practice more than a hundred times a year.
 | `project-root` | `.` | Directory holding `spyglass.json` |
 | `baseline-path` | `.github/tsb-spyglass-baseline.json` | Known errors, relative to `project-root` |
 | `mode` | `check` | `check`, `write-baseline-candidate`, or `shadow` |
-| `allow-corpus-shrink` | `false` | Accept a corpus far smaller than the baseline recorded |
+| `allow-corpus-shrink` | `false` | Accept a corpus that no longer matches the recorded size (`write-baseline-candidate` only) |
 | `cache-root` | platform default | Engine cache (vanilla data, symbol tables) |
 | `json-report` | — | Write a machine-readable report to this path |
 
@@ -56,9 +56,10 @@ a fraction of the real errors and hide the rest for good. That covers:
   a corpus walk that comes back empty makes `total - analyzed` zero as well, so every threshold
   phrased as a difference passes;
 - a corpus that shrank to less than half the size the baseline recorded, or that left more files
-  unanalyzed than the baseline allows. A shrink that is intended is accepted with
-  `allow-corpus-shrink: true`, which is also how a replacement baseline gets generated: without it,
-  `write-baseline-candidate` runs into the same check and produces nothing;
+  unanalyzed than the baseline allows. When the change is intended, regenerate the baseline with
+  `mode: write-baseline-candidate` and `allow-corpus-shrink: true`, review the candidate, and adopt
+  it. That waiver is rejected in the other modes on purpose — in a `check` workflow it would be a
+  standing permission for a corpus that quietly stopped being found;
 - an error-level line from the engine — a dependency that failed to download is only ever reported
   this way, and the run then checks the corpus against an empty world. The one exception is a
   failure to *save* the engine cache, which happens after every diagnostic has been published and
@@ -101,6 +102,13 @@ pnpm run build          # bundles dist/index.js
 ```
 
 `pnpm run check-dist` rebuilds and fails if the committed bundle is stale.
+
+**Run these one at a time.** `build:engine` deletes the engine's `lib/` before compiling, so that
+what remains afterwards is provably the output of that run rather than something an earlier build
+left behind. A `build`, `check-dist` or `typecheck` running concurrently in the same checkout would
+read that directory while it is being replaced, and could pick up a mix of old and new output. The
+CI workflow is serial; if that ever changes, this needs a lock or a staging directory rather than
+an in-place delete.
 
 ### Running it outside a workflow
 

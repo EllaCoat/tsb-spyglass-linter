@@ -308,36 +308,44 @@ function corpusSizeProblems(
 		return problems
 	}
 
+	// Both comparisons below are against numbers the baseline recorded, and both are waived
+	// together. Waiving only one would leave the other as a trap of the same shape: a failure whose
+	// advice is to regenerate the baseline, in a mode where regenerating hits the same check and
+	// produces nothing. The waiver is an input rather than something candidate mode implies, so
+	// that a broken run in that mode still fails by default instead of quietly writing the baseline
+	// that legitimizes it.
+	const waive = (message: string, advice: string) => {
+		if (allowShrink) {
+			notes.push(`${message}; accepted because allow-corpus-shrink is set.`)
+		} else {
+			problems.push(`${message}; ${advice}`)
+		}
+	}
+
 	const unanalyzedFiles = result.totalFiles - result.analyzedFiles
 	if (unanalyzedFiles > baseline.corpus.unanalyzedFilesAllowance) {
-		problems.push(
+		waive(
 			`${unanalyzedFiles} files were not analyzed, but the baseline allows only `
 				+ `${baseline.corpus.unanalyzedFilesAllowance}; errors in the missing files cannot `
 				+ 'be reported',
+			REGENERATION_ADVICE,
 		)
 	}
 
 	const recorded = baseline.corpus.analyzedFiles
 	if (result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
-		// The waiver is an input rather than an exemption for `write-baseline-candidate`, because
-		// the advice this failure used to give — regenerate the baseline — ran into the very check
-		// it was advising around, in that mode too. Someone has to state that the shrink is
-		// intended; letting the candidate mode imply it would allow a broken run to quietly
-		// produce the baseline that legitimizes itself.
-		const message = `only ${result.analyzedFiles} files were analyzed, against ${recorded} `
-			+ 'when the baseline was recorded'
-		if (allowShrink) {
-			notes.push(`${message}; accepted because allow-corpus-shrink is set.`)
-		} else {
-			problems.push(
-				`${message}; if the corpus really did shrink that much, re-run with `
-					+ 'allow-corpus-shrink: true (which also lets mode: write-baseline-candidate '
-					+ 'produce a replacement baseline)',
-			)
-		}
+		waive(
+			`only ${result.analyzedFiles} files were analyzed, against ${recorded} when the `
+				+ 'baseline was recorded',
+			REGENERATION_ADVICE,
+		)
 	}
 	return problems
 }
+
+const REGENERATION_ADVICE =
+	'if the corpus really did change that much, re-run with mode: write-baseline-candidate and '
+	+ 'allow-corpus-shrink: true, review the candidate, and adopt it as the baseline'
 
 function resolveBaseline(
 	inputs: Inputs,

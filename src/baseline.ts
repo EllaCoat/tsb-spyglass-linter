@@ -145,11 +145,24 @@ function validate(parsed: unknown): BaselineLoad {
 				+ `(${describeValue(totalFiles)})`,
 		}
 	}
-	if (allowance > totalFiles) {
+	// The allowance may not exceed what the recorded run actually left unanalyzed. Bounding it by
+	// `totalFiles` alone was not enough: `{ totalFiles: 1000, analyzedFiles: 1000, allowance: 1000 }`
+	// passed that test, and then accepted a run that analyzed 500 of the same 1000 files — 500
+	// unanalyzed sits inside the allowance, and 500 out of 1000 is not below the shrink threshold
+	// either, so nothing else would have caught it.
+	//
+	// An inequality rather than the writer's exact equality, because the two directions are not
+	// symmetric. A hand-tightened allowance — smaller than what was observed — only makes the check
+	// stricter, and someone narrowing it is doing the right thing. A hand-loosened one is precisely
+	// the hole above. Requiring exact equality would also reject a baseline whose allowance was
+	// deliberately narrowed, for no gain.
+	const recordedUnanalyzed = totalFiles - analyzedFiles
+	if (allowance > recordedUnanalyzed) {
 		return {
 			kind: 'invalid',
-			reason: `allows ${describeValue(allowance)} unanalyzed files out of a recorded `
-				+ `${describeValue(totalFiles)}, which would accept any corpus at all`,
+			reason: `allows ${describeValue(allowance)} unanalyzed files, but the run it was `
+				+ `recorded from left ${recordedUnanalyzed} of ${describeValue(totalFiles)} `
+				+ 'unanalyzed; an allowance wider than that accepts files that were never checked',
 		}
 	}
 

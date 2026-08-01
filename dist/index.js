@@ -37101,10 +37101,11 @@ function validate(parsed) {
       reason: `records more analyzed files (${describeValue(analyzedFiles)}) than total files (${describeValue(totalFiles)})`
     };
   }
-  if (allowance > totalFiles) {
+  const recordedUnanalyzed = totalFiles - analyzedFiles;
+  if (allowance > recordedUnanalyzed) {
     return {
       kind: "invalid",
-      reason: `allows ${describeValue(allowance)} unanalyzed files out of a recorded ${describeValue(totalFiles)}, which would accept any corpus at all`
+      reason: `allows ${describeValue(allowance)} unanalyzed files, but the run it was recorded from left ${recordedUnanalyzed} of ${describeValue(totalFiles)} unanalyzed; an allowance wider than that accepts files that were never checked`
     };
   }
   const rawEntries = parsed["entries"];
@@ -37236,6 +37237,12 @@ function readInputs(argv, env2) {
   if (!isMode(mode)) {
     throw new InputError(`mode must be one of ${MODES.join(", ")}, got "${mode}"`);
   }
+  const allowCorpusShrink = readBoolean("allow-corpus-shrink", read("allow-corpus-shrink", "false"));
+  if (allowCorpusShrink && mode !== "write-baseline-candidate") {
+    throw new InputError(
+      "allow-corpus-shrink is only accepted with mode: write-baseline-candidate. Regenerate the baseline there, review the candidate, adopt it, and check runs against the new size with the guard intact"
+    );
+  }
   const projectRoot = import_node_path3.default.resolve(read("project-root", "."));
   const baselinePath = import_node_path3.default.resolve(
     projectRoot,
@@ -37248,7 +37255,7 @@ function readInputs(argv, env2) {
     baselinePath,
     candidatePath: candidatePathFor(baselinePath),
     mode,
-    allowCorpusShrink: readBoolean("allow-corpus-shrink", read("allow-corpus-shrink", "false")),
+    allowCorpusShrink,
     cacheRoot: cacheRoot === "" ? void 0 : import_node_path3.default.resolve(cacheRoot),
     // Resolved against the working directory rather than the project root: the report is an
     // artifact of the run, not part of the corpus.
@@ -63123,25 +63130,30 @@ function corpusSizeProblems(result, baseline, allowShrink, notes) {
   if (!baseline) {
     return problems;
   }
+  const waive = (message2, advice) => {
+    if (allowShrink) {
+      notes.push(`${message2}; accepted because allow-corpus-shrink is set.`);
+    } else {
+      problems.push(`${message2}; ${advice}`);
+    }
+  };
   const unanalyzedFiles = result.totalFiles - result.analyzedFiles;
   if (unanalyzedFiles > baseline.corpus.unanalyzedFilesAllowance) {
-    problems.push(
-      `${unanalyzedFiles} files were not analyzed, but the baseline allows only ${baseline.corpus.unanalyzedFilesAllowance}; errors in the missing files cannot be reported`
+    waive(
+      `${unanalyzedFiles} files were not analyzed, but the baseline allows only ${baseline.corpus.unanalyzedFilesAllowance}; errors in the missing files cannot be reported`,
+      REGENERATION_ADVICE
     );
   }
   const recorded = baseline.corpus.analyzedFiles;
   if (result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
-    const message2 = `only ${result.analyzedFiles} files were analyzed, against ${recorded} when the baseline was recorded`;
-    if (allowShrink) {
-      notes.push(`${message2}; accepted because allow-corpus-shrink is set.`);
-    } else {
-      problems.push(
-        `${message2}; if the corpus really did shrink that much, re-run with allow-corpus-shrink: true (which also lets mode: write-baseline-candidate produce a replacement baseline)`
-      );
-    }
+    waive(
+      `only ${result.analyzedFiles} files were analyzed, against ${recorded} when the baseline was recorded`,
+      REGENERATION_ADVICE
+    );
   }
   return problems;
 }
+var REGENERATION_ADVICE = "if the corpus really did change that much, re-run with mode: write-baseline-candidate and allow-corpus-shrink: true, review the candidate, and adopt it as the baseline";
 function resolveBaseline(inputs, problems, notes) {
   const load = loadBaseline(inputs.baselinePath);
   const required = inputs.mode === "check";
