@@ -48,10 +48,22 @@ it.
 A run that could not analyze the corpus fails as an infrastructure problem instead, and does so in
 every mode, including the two that never fail on diagnostics — a run that analyzed nothing must not
 look like a run that found nothing, and a baseline candidate built from a partial run would record
-a fraction of the real errors and hide the rest for good. That covers a cancelled analysis, an
-initializer that threw, a baseline that is missing or unreadable in `check` mode, an error-level
-line from the engine (a dependency that failed to download is only ever reported this way), and a
-run that left more files unanalyzed than the baseline recorded.
+a fraction of the real errors and hide the rest for good. That covers:
+
+- a cancelled analysis, or an initializer that threw;
+- **an analysis that covered no files at all**, checked as a count rather than as a difference:
+  a corpus walk that comes back empty makes `total - analyzed` zero as well, so every threshold
+  phrased as a difference passes;
+- a corpus that shrank to less than half the size the baseline recorded, or that left more files
+  unanalyzed than the baseline allows;
+- an error-level line from the engine — a dependency that failed to download is only ever reported
+  this way, and the run then checks the corpus against an empty world;
+- a baseline that is missing or unreadable in `check` mode, including one whose counts are not
+  usable integers: a count of `Infinity` would otherwise be a budget wide enough to accept
+  everything;
+- a baseline candidate that could not be written, or a report or output that could not be
+  published. The report, the summary and the outputs are attempted independently so that one
+  failure does not cost the others, but any of them failing still fails the run.
 
 ## Baseline
 

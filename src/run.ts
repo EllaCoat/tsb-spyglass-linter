@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AnalysisRun } from './analyzer.js'
-import { analyzeCorpus, EngineLog } from './analyzer.js'
+import { analyzeCorpus, defaultCacheRoot, EngineLog } from './analyzer.js'
 import type { Baseline } from './baseline.js'
 import { buildBaseline, loadBaseline, writeBaseline } from './baseline.js'
 import type { Comparison } from './compare.js'
@@ -30,6 +30,9 @@ export async function run(
 	reporter.log(`tsb-spyglass-linter ${__ACTION_VERSION__} (engine ${__ENGINE_SHA__})`)
 	reporter.log(`mode: ${inputs.mode}`)
 	reporter.log(`project root: ${inputs.projectRoot}`)
+	// Echoed because it is the one input with an implicit value, and a run that fetched vanilla
+	// data into an unexpected directory is otherwise only visible as an unexplained slow start.
+	reporter.log(`cache root: ${inputs.cacheRoot ?? `${defaultCacheRoot()} (platform default)`}`)
 
 	const log = new EngineLog()
 	let analysis: AnalysisRun | undefined
@@ -53,7 +56,7 @@ export async function run(
 	// stepped over, and the run then checks the corpus against an empty world — few diagnostics,
 	// all of them meaningless. Treating any error-level line as an infrastructure problem is the
 	// only way to keep that from passing as a clean run.
-	problems.push(...engineErrorProblems(log.errors))
+	problems.push(...engineErrorProblems(log.errorCount, log.errors))
 
 	if (!analysis) {
 		return finish({
@@ -89,13 +92,7 @@ export async function run(
 	const baseline = resolveBaseline(inputs, problems, notes)
 	const comparison = compareToBaseline(fingerprinted, baseline)
 
-	if (baseline && unanalyzedFiles > baseline.corpus.unanalyzedFilesAllowance) {
-		problems.push(
-			`${unanalyzedFiles} files were not analyzed, but the baseline allows only `
-				+ `${baseline.corpus.unanalyzedFilesAllowance}; errors in the missing files cannot `
-				+ 'be reported',
-		)
-	}
+	problems.push(...corpusSizeProblems(analysis.result, baseline))
 	if (checkerFailedFiles > 0) {
 		notes.push(
 			`${checkerFailedFiles} file(s) had a checker failure; their diagnostics are partial and `
@@ -187,13 +184,17 @@ async function finish(options: FinishOptions): Promise<Outcome> {
 	]
 	// The report comes before the outputs, and each piece is attempted independently: a runner
 	// that cannot take one of them must not cost the run the others, and least of all the
-	// diagnostics somebody has to act on.
+	// diagnostics somebody has to act on. What it must also not do is pass: a JSON report a later
+	// step reads, or an output another job branches on, that never got written is a wrong answer
+	// delivered silently, so the failures are collected and folded into the verdict below.
+	const emissionFailures: string[] = []
 	if (inputs.jsonReportPath) {
-		attempt(reporter, 'write the JSON report', () => writeJsonReport(options, outcome))
+		attempt(reporter, emissionFailures, 'write the JSON report', () =>
+			writeJsonReport(options, outcome))
 	}
-	await attemptAsync(reporter, 'write the job summary', () =>
+	await attemptAsync(reporter, emissionFailures, 'write the job summary', () =>
 		reporter.writeSummary({ heading: 'Spyglass analysis', rows, notes }))
-	attempt(reporter, 'publish the action outputs', () => {
+	attempt(reporter, emissionFailures, 'publish the action outputs', () => {
 		reporter.setOutput('new-errors', String(comparison.newCount))
 		reporter.setOutput('known-errors', String(comparison.knownCount))
 		reporter.setOutput('stale-baseline-entries', String(comparison.staleEntryCount))
@@ -205,30 +206,104 @@ async function finish(options: FinishOptions): Promise<Outcome> {
 		reporter.setOutput('duration-ms', String(durationMs))
 	})
 
-	if (outcome.kind !== 'success') {
-		reporter.fail(outcome.message)
+	// Re-decided rather than patched: an emission failure is an infrastructure problem like any
+	// other, and running it through the same table keeps one place deciding what a failure means.
+	// The summary was already written and cannot mention this, which is why it is also logged.
+	const finalOutcome = emissionFailures.length === 0 ? outcome : decideOutcome({
+		mode: inputs.mode,
+		newErrors: comparison.newCount,
+		infrastructureProblems: [...options.problems, ...emissionFailures],
+	})
+
+	if (finalOutcome.kind !== 'success') {
+		reporter.fail(finalOutcome.message)
 	}
-	return outcome
+	return finalOutcome
 }
 
-function attempt(reporter: Reporter, what: string, action: () => void): void {
+function attempt(
+	reporter: Reporter,
+	failures: string[],
+	what: string,
+	action: () => void,
+): void {
 	try {
 		action()
 	} catch (e) {
-		reporter.log(`Could not ${what}: ${describe(e)}`)
+		const message = `could not ${what}: ${describe(e)}`
+		failures.push(message)
+		reporter.log(message)
 	}
 }
 
 async function attemptAsync(
 	reporter: Reporter,
+	failures: string[],
 	what: string,
 	action: () => Promise<void>,
 ): Promise<void> {
 	try {
 		await action()
 	} catch (e) {
-		reporter.log(`Could not ${what}: ${describe(e)}`)
+		const message = `could not ${what}: ${describe(e)}`
+		failures.push(message)
+		reporter.log(message)
 	}
+}
+
+/**
+ * How much of the previously analyzed corpus has to still be there. A pack legitimately loses
+ * files, but losing half of them between two runs is far more likely to be a broken analysis than
+ * a deliberate deletion — and a run that stopped seeing files reports fewer errors, not more, so
+ * nothing else in this action would notice.
+ */
+const MIN_RETAINED_CORPUS_FRACTION = 0.5
+
+/**
+ * Decides whether the analysis covered enough of the corpus for its silence to mean anything.
+ *
+ * `analyzedFiles === 0` is checked on its own, unconditionally, and not through the difference
+ * `totalFiles - analyzedFiles`: when the corpus walk itself comes back empty both numbers are
+ * zero, the difference is zero too, and every threshold expressed as a difference passes. That is
+ * not hypothetical — omitting the `FileWatcher` from `ready()` produces exactly that state, with
+ * `cancelled: false` and no diagnostics, which is indistinguishable from a clean corpus unless the
+ * count itself is the thing being checked.
+ */
+function corpusSizeProblems(
+	result: AnalysisRun['result'],
+	baseline: Baseline | undefined,
+): string[] {
+	if (result.analyzedFiles === 0) {
+		return [
+			`no files were analyzed (the corpus walk found ${result.totalFiles}); the project root `
+				+ 'may be wrong, the files may all be excluded, or the analysis may not have run at '
+				+ 'all — a run that checked nothing cannot report that nothing is wrong',
+		]
+	}
+
+	const problems: string[] = []
+	if (!baseline) {
+		return problems
+	}
+
+	const unanalyzedFiles = result.totalFiles - result.analyzedFiles
+	if (unanalyzedFiles > baseline.corpus.unanalyzedFilesAllowance) {
+		problems.push(
+			`${unanalyzedFiles} files were not analyzed, but the baseline allows only `
+				+ `${baseline.corpus.unanalyzedFilesAllowance}; errors in the missing files cannot `
+				+ 'be reported',
+		)
+	}
+
+	const recorded = baseline.corpus.analyzedFiles
+	if (recorded > 0 && result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
+		problems.push(
+			`only ${result.analyzedFiles} files were analyzed, against ${recorded} when the `
+				+ 'baseline was recorded; if the corpus really did shrink that much, regenerate the '
+				+ 'baseline with mode: write-baseline-candidate',
+		)
+	}
+	return problems
 }
 
 function resolveBaseline(
@@ -322,7 +397,8 @@ interface WriteCandidateOptions {
 	inputs: Inputs
 	analysis: AnalysisRun
 	fingerprinted: readonly Fingerprinted[]
-	problems: readonly string[]
+	/** Appended to when the candidate cannot be produced, which fails the run. */
+	problems: string[]
 	notes: string[]
 }
 
@@ -350,7 +426,11 @@ function writeCandidate(options: WriteCandidateOptions): void {
 				+ `move it to ${inputs.baselinePath} to adopt it.`,
 		)
 	} catch (e) {
-		notes.push(`Could not write ${inputs.candidatePath}: ${describe(e)}`)
+		// The only product this mode has. A green run with no candidate on disk reads as "the
+		// candidate is ready" to whoever asked for it, and the next step is to commit a file that
+		// is not there — or, worse, an older one that is.
+		problems.push(`the baseline candidate could not be written to ${inputs.candidatePath}: `
+			+ describe(e))
 	}
 }
 
@@ -417,15 +497,20 @@ function writeJsonReport(options: FinishOptions, outcome: Outcome): void {
 	fs.writeFileSync(inputs.jsonReportPath, JSON.stringify(report, undefined, '\t') + '\n')
 }
 
-function engineErrorProblems(errors: readonly string[]): string[] {
-	if (errors.length === 0) {
+/**
+ * @param count Every error the engine reported. Drives the decision, so that an error arriving
+ * after the log stopped retaining text still fails the run.
+ * @param retained The subset whose text is available to quote.
+ */
+function engineErrorProblems(count: number, retained: readonly string[]): string[] {
+	if (count === 0) {
 		return []
 	}
-	const quoted = errors.slice(0, MAX_QUOTED_ENGINE_ERRORS).map(firstLine)
-	if (errors.length > MAX_QUOTED_ENGINE_ERRORS) {
-		quoted.push(`and ${errors.length - MAX_QUOTED_ENGINE_ERRORS} more`)
+	const quoted = retained.slice(0, MAX_QUOTED_ENGINE_ERRORS).map(firstLine)
+	if (count > quoted.length) {
+		quoted.push(`and ${count - quoted.length} more`)
 	}
-	return [`the engine reported ${errors.length} error(s): ${quoted.join(' | ')}`]
+	return [`the engine reported ${count} error(s): ${quoted.join(' | ')}`]
 }
 
 function firstLine(text: string): string {

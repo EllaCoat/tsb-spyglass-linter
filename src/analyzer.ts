@@ -32,7 +32,11 @@ export class EngineLog {
 	readonly entries: EngineLogEntry[] = []
 
 	/** Bounded so that a pathological run cannot exhaust memory through the log alone. */
-	readonly #limit = 20000
+	readonly #entryLimit = 20000
+	/** Error texts are kept separately, and far fewer are needed: they are quoted, not browsed. */
+	readonly #errorTextLimit = 100
+	readonly #errorTexts: string[] = []
+	#errorCount = 0
 
 	readonly logger: core.Logger = {
 		error: (data: unknown, ...args: unknown[]) => this.#push('error', data, args),
@@ -41,16 +45,34 @@ export class EngineLog {
 		warn: (data: unknown, ...args: unknown[]) => this.#push('warn', data, args),
 	}
 
-	get errors(): string[] {
-		return this.entries.filter((e) => e.level === 'error').map((e) => e.text)
+	/** Every error the engine reported, whether or not its text was retained. */
+	get errorCount(): number {
+		return this.#errorCount
+	}
+
+	/** The retained error texts, for quoting in the report. */
+	get errors(): readonly string[] {
+		return this.#errorTexts
 	}
 
 	#push(level: LogLevel, data: unknown, args: readonly unknown[]): void {
-		if (this.entries.length >= this.#limit) {
+		// Counted before anything can be dropped. An error that arrives past a cap is still an
+		// error, and deciding the run's fate from a truncated log would mean a chatty run —
+		// exactly the kind that is going wrong — could report a clean result.
+		if (level === 'error') {
+			this.#errorCount += 1
+		}
+		const overEntryLimit = this.entries.length >= this.#entryLimit
+		if (overEntryLimit && (level !== 'error' || this.#errorTexts.length >= this.#errorTextLimit)) {
 			return
 		}
 		const text = [data, ...args].map(format).join(' ')
-		this.entries.push({ level, text })
+		if (level === 'error' && this.#errorTexts.length < this.#errorTextLimit) {
+			this.#errorTexts.push(text)
+		}
+		if (!overEntryLimit) {
+			this.entries.push({ level, text })
+		}
 	}
 }
 

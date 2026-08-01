@@ -35,7 +35,7 @@ export function readInputs(argv: readonly string[], env: NodeJS.ProcessEnv): Inp
 		if (flag !== undefined) {
 			return flag.trim()
 		}
-		return (env[`INPUT_${name.replace(/-/g, '_').toUpperCase()}`] ?? fallback).trim()
+		return (env[envNameOf(name)] ?? fallback).trim()
 	}
 
 	const mode = read('mode', 'check')
@@ -61,6 +61,18 @@ export function readInputs(argv: readonly string[], env: NodeJS.ProcessEnv): Inp
 		// artifact of the run, not part of the corpus.
 		jsonReportPath: jsonReport === '' ? undefined : path.resolve(jsonReport),
 	}
+}
+
+/**
+ * The environment variable a runner puts an input in.
+ *
+ * The transformation is uppercasing and spaces to underscores — **hyphens are left alone**, so
+ * `project-root` arrives as `INPUT_PROJECT-ROOT`, not `INPUT_PROJECT_ROOT`. This mirrors
+ * `@actions/core`'s own `getInput`, and getting it wrong is silent: the lookup misses, the default
+ * applies, and the action analyzes `.` while the workflow believes it passed a path.
+ */
+export function envNameOf(inputName: string): string {
+	return `INPUT_${inputName.replace(/ /g, '_').toUpperCase()}`
 }
 
 function parseFlags(argv: readonly string[]): Map<string, string> {
