@@ -1,0 +1,28 @@
+{
+	"name": "tsb-spyglass-linter",
+	"version": "0.1.0",
+	"description": "Datapack CI linter powered by Spyglass v4",
+	"license": "MIT",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=22.15.0"
+	},
+	"//packageManager": "Pinned to 10.15.0 rather than the latest 11.x: pnpm 11 rejects the engine submodule's lockfile with ERR_PNPM_TRUST_DOWNGRADE, and regenerating that lockfile would mean changing the engine repository.",
+	"packageManager": "pnpm@10.15.0",
+	"scripts": {
+		"build:engine": "node scripts/build-engine.mjs",
+		"build": "node scripts/build.mjs",
+		"check-dist": "node scripts/check-dist.mjs",
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@types/node": "^26.1.2",
+		"esbuild": "^0.28.1",
+		"typescript": "^7.0.2"
+	},
+	"dependencies": {
+		"@actions/core": "^3.0.1",
+		"env-paths": "^4.0.0"
+	}
+}

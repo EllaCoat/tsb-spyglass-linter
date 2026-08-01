@@ -1,0 +1,55 @@
+name: TSB Spyglass Linter
+description: Statically analyze a Minecraft datapack with the Spyglass v4 engine
+author: EllaCoat
+
+runs:
+  # The engine requires Node >= 22.15.0 (it uses `Promise.withResolvers()`), so the node20
+  # runtime cannot run it.
+  using: node24
+  main: dist/index.js
+
+branding:
+  icon: check-square
+  color: green
+
+inputs:
+  project-root:
+    description: 'Directory holding spyglass.json. Analysis is scoped to this tree.'
+    required: false
+    default: '.'
+  baseline-path:
+    description: 'Path to the baseline file, relative to project-root. Errors recorded there are treated as known and do not fail the run.'
+    required: false
+    default: '.github/tsb-spyglass-baseline.json'
+  mode:
+    description: 'check = compare against the baseline and fail on new errors. write-baseline-candidate = emit a candidate file and never fail. shadow = report everything but never fail.'
+    required: false
+    default: 'check'
+  cache-root:
+    description: 'Directory for the engine cache (vanilla data downloads and symbol tables). Defaults to the platform cache directory.'
+    required: false
+    default: ''
+  json-report:
+    description: 'If set, a machine-readable report is written to this path.'
+    required: false
+    default: ''
+
+outputs:
+  new-errors:
+    description: 'Number of errors not present in the baseline.'
+  known-errors:
+    description: 'Number of errors matched against the baseline.'
+  stale-baseline-entries:
+    description: 'Number of baseline entries that no longer correspond to a reported error.'
+  warnings:
+    description: 'Number of warning-severity diagnostics.'
+  information:
+    description: 'Number of information-severity diagnostics.'
+  analyzed-files:
+    description: 'Files whose checker completed and whose diagnostics were published.'
+  total-files:
+    description: 'Files the analysis walked.'
+  unanalyzed-files:
+    description: 'total-files minus analyzed-files.'
+  duration-ms:
+    description: 'Wall-clock duration of the analysis.'

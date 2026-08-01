@@ -1,0 +1,32 @@
+{
+	"compilerOptions": {
+		"target": "ES2023",
+		"lib": ["ES2023"],
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"types": ["node"],
+
+		"strict": true,
+		"noUncheckedIndexedAccess": true,
+		"noImplicitOverride": true,
+		"exactOptionalPropertyTypes": true,
+		"verbatimModuleSyntax": true,
+
+		"skipLibCheck": true,
+		"isolatedModules": true,
+
+		// esbuild produces the shipped bundle; tsc is only here to type-check.
+		"noEmit": true,
+
+		// The engine is a submodule rather than a dependency, so its types are resolved from the
+		// built `lib/` output directly. `scripts/build.mjs` performs the matching resolution for
+		// the bundle through esbuild's `nodePaths`. TypeScript 7 removed `baseUrl`, so these are
+		// relative to this file.
+		"paths": {
+			"@spyglassmc/core/lib/*": ["./vendor/Spyglass/packages/core/lib/*"],
+			"@spyglassmc/*": ["./vendor/Spyglass/packages/*/lib/index.d.ts"]
+		}
+	},
+	"include": ["src/**/*.ts", "scripts/**/*.mjs"],
+	"exclude": ["node_modules", "dist", "vendor"]
+}

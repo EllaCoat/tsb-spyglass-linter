@@ -1,0 +1,3 @@
+[submodule "vendor/Spyglass"]
+	path = vendor/Spyglass
+	url = https://github.com/EllaCoat/Spyglass.git

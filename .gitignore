@@ -1,0 +1,13 @@
+node_modules/
+*.tsbuildinfo
+.eslintcache
+
+# Build inputs produced from the submodule. `dist/` itself is committed — it is what the
+# action runs — but nothing under vendor/ is.
+vendor/Spyglass/**/lib/
+vendor/Spyglass/**/dist/
+vendor/Spyglass/**/out/
+vendor/Spyglass/**/test-out/
+
+# Build metadata, useful locally but not worth versioning alongside the bundle.
+dist/metafile.json
