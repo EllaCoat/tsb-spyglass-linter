@@ -28,6 +28,33 @@ export interface EngineLogEntry {
  * but are not comparable to a healthy run. The caller owns this object so that the log survives an
  * exception thrown out of the analysis.
  */
+/**
+ * Messages the engine logs when writing its cache out did not work.
+ *
+ * These are the one class of error-level line that does not compromise the analysis. The cache is
+ * saved at the end of `analyzeProject`, after every diagnostic has been published, and the engine
+ * says so where it catches the failure: "The analysis itself succeeded and its diagnostics are
+ * already published, so a failed save is reported to the log alone"
+ * (`core/src/service/Project.ts`). A full disk or a read-only cache directory would otherwise fail
+ * a run whose results are complete and correct.
+ *
+ * Matching on message text is the only signal available — the logger receives no structured
+ * category — so the list is anchored to the engine's own wording and everything it does not match
+ * stays fatal. If the engine rewords a message, a benign cache failure starts failing runs: loud
+ * and fixable, which is the direction this has to err in.
+ */
+const CACHE_PERSISTENCE_MARKERS = [
+	// `Project#close`, `Project#analyzeProject`, and the `[${origin}] Failed saving cache` variant.
+	'Failed saving cache',
+	'[Project#cache-autosave]',
+	// `CacheService#save`, both the write itself and its temp-file cleanup.
+	'[CacheService#save]',
+]
+
+function isCachePersistenceFailure(text: string): boolean {
+	return CACHE_PERSISTENCE_MARKERS.some((marker) => text.includes(marker))
+}
+
 export class EngineLog {
 	readonly entries: EngineLogEntry[] = []
 
@@ -35,8 +62,10 @@ export class EngineLog {
 	readonly #entryLimit = 20000
 	/** Error texts are kept separately, and far fewer are needed: they are quoted, not browsed. */
 	readonly #errorTextLimit = 100
-	readonly #errorTexts: string[] = []
-	#errorCount = 0
+	readonly #blockingErrorTexts: string[] = []
+	readonly #cacheErrorTexts: string[] = []
+	#blockingErrorCount = 0
+	#cacheErrorCount = 0
 
 	readonly logger: core.Logger = {
 		error: (data: unknown, ...args: unknown[]) => this.#push('error', data, args),
@@ -45,30 +74,46 @@ export class EngineLog {
 		warn: (data: unknown, ...args: unknown[]) => this.#push('warn', data, args),
 	}
 
-	/** Every error the engine reported, whether or not its text was retained. */
-	get errorCount(): number {
-		return this.#errorCount
+	/** Errors that make the run's results untrustworthy, whether or not their text was retained. */
+	get blockingErrorCount(): number {
+		return this.#blockingErrorCount
 	}
 
-	/** The retained error texts, for quoting in the report. */
-	get errors(): readonly string[] {
-		return this.#errorTexts
+	/** The retained blocking error texts, for quoting in the report. */
+	get blockingErrors(): readonly string[] {
+		return this.#blockingErrorTexts
+	}
+
+	/** Errors that only cost the next run its warm cache. */
+	get cacheErrorCount(): number {
+		return this.#cacheErrorCount
+	}
+
+	get cacheErrors(): readonly string[] {
+		return this.#cacheErrorTexts
 	}
 
 	#push(level: LogLevel, data: unknown, args: readonly unknown[]): void {
-		// Counted before anything can be dropped. An error that arrives past a cap is still an
-		// error, and deciding the run's fate from a truncated log would mean a chatty run —
-		// exactly the kind that is going wrong — could report a clean result.
-		if (level === 'error') {
-			this.#errorCount += 1
-		}
 		const overEntryLimit = this.entries.length >= this.#entryLimit
-		if (overEntryLimit && (level !== 'error' || this.#errorTexts.length >= this.#errorTextLimit)) {
+		if (level !== 'error') {
+			if (!overEntryLimit) {
+				this.entries.push({ level, text: [data, ...args].map(format).join(' ') })
+			}
 			return
 		}
+
+		// Errors are formatted and counted before any cap can apply. One that arrives past a limit
+		// is still an error, and deciding the run's fate from a truncated log would let a chatty
+		// run — exactly the kind that is going wrong — report a clean result.
 		const text = [data, ...args].map(format).join(' ')
-		if (level === 'error' && this.#errorTexts.length < this.#errorTextLimit) {
-			this.#errorTexts.push(text)
+		const texts = isCachePersistenceFailure(text) ? this.#cacheErrorTexts : this.#blockingErrorTexts
+		if (texts === this.#cacheErrorTexts) {
+			this.#cacheErrorCount += 1
+		} else {
+			this.#blockingErrorCount += 1
+		}
+		if (texts.length < this.#errorTextLimit) {
+			texts.push(text)
 		}
 		if (!overEntryLimit) {
 			this.entries.push({ level, text })

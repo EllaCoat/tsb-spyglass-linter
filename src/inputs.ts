@@ -13,6 +13,8 @@ export interface Inputs {
 	/** Absolute path of the candidate `write-baseline-candidate` writes. */
 	candidatePath: string
 	mode: Mode
+	/** Waives the check that the corpus is still roughly the size the baseline recorded. */
+	allowCorpusShrink: boolean
 	/** Absolute path, or `undefined` to let the engine's platform default apply. */
 	cacheRoot: string | undefined
 	/** Absolute path, or `undefined` when no machine-readable report was requested. */
@@ -56,11 +58,28 @@ export function readInputs(argv: readonly string[], env: NodeJS.ProcessEnv): Inp
 		baselinePath,
 		candidatePath: candidatePathFor(baselinePath),
 		mode,
+		allowCorpusShrink: readBoolean('allow-corpus-shrink', read('allow-corpus-shrink', 'false')),
 		cacheRoot: cacheRoot === '' ? undefined : path.resolve(cacheRoot),
 		// Resolved against the working directory rather than the project root: the report is an
 		// artifact of the run, not part of the corpus.
 		jsonReportPath: jsonReport === '' ? undefined : path.resolve(jsonReport),
 	}
+}
+
+/**
+ * Only `true` and `false` are accepted. A typo in a waiver has to be an error rather than a quiet
+ * `false`, and — worse — a permissive reading like "any non-empty string is true" would turn one
+ * into a quiet `true`.
+ */
+function readBoolean(name: string, value: string): boolean {
+	const normalized = value.toLowerCase()
+	if (normalized === '' || normalized === 'false') {
+		return false
+	}
+	if (normalized === 'true') {
+		return true
+	}
+	throw new InputError(`${name} must be true or false, got "${value}"`)
 }
 
 /**

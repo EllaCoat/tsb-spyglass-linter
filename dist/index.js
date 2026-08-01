@@ -37083,13 +37083,29 @@ function validate(parsed) {
       reason: `has an unusable corpus.unanalyzedFilesAllowance (${describeValue(allowance)}); it must be an integer between 0 and ${MAX_FILE_COUNT}`
     };
   }
-  for (const field of ["totalFiles", "analyzedFiles"]) {
-    if (corpus[field] !== void 0 && !isCount(corpus[field], MAX_FILE_COUNT)) {
-      return {
-        kind: "invalid",
-        reason: `has an unusable corpus.${field} (${describeValue(corpus[field])})`
-      };
-    }
+  const unusableCorpusField = (field, value) => ({
+    kind: "invalid",
+    reason: `has an unusable corpus.${field} (${describeValue(value)}); it must be an integer between 1 and ${MAX_FILE_COUNT}`
+  });
+  const totalFiles = corpus["totalFiles"];
+  if (!isCount(totalFiles, MAX_FILE_COUNT) || totalFiles < 1) {
+    return unusableCorpusField("totalFiles", totalFiles);
+  }
+  const analyzedFiles = corpus["analyzedFiles"];
+  if (!isCount(analyzedFiles, MAX_FILE_COUNT) || analyzedFiles < 1) {
+    return unusableCorpusField("analyzedFiles", analyzedFiles);
+  }
+  if (analyzedFiles > totalFiles) {
+    return {
+      kind: "invalid",
+      reason: `records more analyzed files (${describeValue(analyzedFiles)}) than total files (${describeValue(totalFiles)})`
+    };
+  }
+  if (allowance > totalFiles) {
+    return {
+      kind: "invalid",
+      reason: `allows ${describeValue(allowance)} unanalyzed files out of a recorded ${describeValue(totalFiles)}, which would accept any corpus at all`
+    };
   }
   const rawEntries = parsed["entries"];
   if (!Array.isArray(rawEntries)) {
@@ -37128,11 +37144,7 @@ function validate(parsed) {
       fingerprintVersion: FINGERPRINT_VERSION,
       engineSha: typeof parsed["engineSha"] === "string" ? parsed["engineSha"] : "",
       generatedAt: typeof parsed["generatedAt"] === "string" ? parsed["generatedAt"] : "",
-      corpus: {
-        totalFiles: countOr(corpus["totalFiles"], 0),
-        analyzedFiles: countOr(corpus["analyzedFiles"], 0),
-        unanalyzedFilesAllowance: allowance
-      },
+      corpus: { totalFiles, analyzedFiles, unanalyzedFilesAllowance: allowance },
       entries
     }
   };
@@ -37236,11 +37248,22 @@ function readInputs(argv, env2) {
     baselinePath,
     candidatePath: candidatePathFor(baselinePath),
     mode,
+    allowCorpusShrink: readBoolean("allow-corpus-shrink", read("allow-corpus-shrink", "false")),
     cacheRoot: cacheRoot === "" ? void 0 : import_node_path3.default.resolve(cacheRoot),
     // Resolved against the working directory rather than the project root: the report is an
     // artifact of the run, not part of the corpus.
     jsonReportPath: jsonReport === "" ? void 0 : import_node_path3.default.resolve(jsonReport)
   };
+}
+function readBoolean(name, value) {
+  const normalized = value.toLowerCase();
+  if (normalized === "" || normalized === "false") {
+    return false;
+  }
+  if (normalized === "true") {
+    return true;
+  }
+  throw new InputError(`${name} must be true or false, got "${value}"`);
 }
 function envNameOf(inputName) {
   return `INPUT_${inputName.replace(/ /g, "_").toUpperCase()}`;
@@ -62612,39 +62635,64 @@ function severityName(severity) {
 }
 
 // src/analyzer.ts
+var CACHE_PERSISTENCE_MARKERS = [
+  // `Project#close`, `Project#analyzeProject`, and the `[${origin}] Failed saving cache` variant.
+  "Failed saving cache",
+  "[Project#cache-autosave]",
+  // `CacheService#save`, both the write itself and its temp-file cleanup.
+  "[CacheService#save]"
+];
+function isCachePersistenceFailure(text) {
+  return CACHE_PERSISTENCE_MARKERS.some((marker2) => text.includes(marker2));
+}
 var EngineLog = class {
   entries = [];
   /** Bounded so that a pathological run cannot exhaust memory through the log alone. */
   #entryLimit = 2e4;
   /** Error texts are kept separately, and far fewer are needed: they are quoted, not browsed. */
   #errorTextLimit = 100;
-  #errorTexts = [];
-  #errorCount = 0;
+  #blockingErrorTexts = [];
+  #cacheErrorTexts = [];
+  #blockingErrorCount = 0;
+  #cacheErrorCount = 0;
   logger = {
     error: (data, ...args) => this.#push("error", data, args),
     info: (data, ...args) => this.#push("info", data, args),
     log: (data, ...args) => this.#push("log", data, args),
     warn: (data, ...args) => this.#push("warn", data, args)
   };
-  /** Every error the engine reported, whether or not its text was retained. */
-  get errorCount() {
-    return this.#errorCount;
+  /** Errors that make the run's results untrustworthy, whether or not their text was retained. */
+  get blockingErrorCount() {
+    return this.#blockingErrorCount;
   }
-  /** The retained error texts, for quoting in the report. */
-  get errors() {
-    return this.#errorTexts;
+  /** The retained blocking error texts, for quoting in the report. */
+  get blockingErrors() {
+    return this.#blockingErrorTexts;
+  }
+  /** Errors that only cost the next run its warm cache. */
+  get cacheErrorCount() {
+    return this.#cacheErrorCount;
+  }
+  get cacheErrors() {
+    return this.#cacheErrorTexts;
   }
   #push(level, data, args) {
-    if (level === "error") {
-      this.#errorCount += 1;
-    }
     const overEntryLimit = this.entries.length >= this.#entryLimit;
-    if (overEntryLimit && (level !== "error" || this.#errorTexts.length >= this.#errorTextLimit)) {
+    if (level !== "error") {
+      if (!overEntryLimit) {
+        this.entries.push({ level, text: [data, ...args].map(format).join(" ") });
+      }
       return;
     }
     const text = [data, ...args].map(format).join(" ");
-    if (level === "error" && this.#errorTexts.length < this.#errorTextLimit) {
-      this.#errorTexts.push(text);
+    const texts = isCachePersistenceFailure(text) ? this.#cacheErrorTexts : this.#blockingErrorTexts;
+    if (texts === this.#cacheErrorTexts) {
+      this.#cacheErrorCount += 1;
+    } else {
+      this.#blockingErrorCount += 1;
+    }
+    if (texts.length < this.#errorTextLimit) {
+      texts.push(text);
     }
     if (!overEntryLimit) {
       this.entries.push({ level, text });
@@ -62922,7 +62970,12 @@ async function run(inputs, reporter, env2) {
   } catch (e) {
     problems.push(`the engine threw before the analysis finished: ${describe2(e)}`);
   }
-  problems.push(...engineErrorProblems(log.errorCount, log.errors));
+  problems.push(...engineErrorProblems(log.blockingErrorCount, log.blockingErrors));
+  if (log.cacheErrorCount > 0) {
+    notes.push(
+      `The engine could not save its cache (${log.cacheErrorCount} error(s)); the analysis itself completed. First: ${firstLine(log.cacheErrors[0] ?? "")}`
+    );
+  }
   if (!analysis) {
     return finish({
       reporter,
@@ -62951,7 +63004,9 @@ async function run(inputs, reporter, env2) {
   const fingerprinted = fingerprintAll(errors, inputs.projectRoot);
   const baseline = resolveBaseline(inputs, problems, notes);
   const comparison = compareToBaseline(fingerprinted, baseline);
-  problems.push(...corpusSizeProblems(analysis.result, baseline));
+  problems.push(
+    ...corpusSizeProblems(analysis.result, baseline, inputs.allowCorpusShrink, notes)
+  );
   if (checkerFailedFiles > 0) {
     notes.push(
       `${checkerFailedFiles} file(s) had a checker failure; their diagnostics are partial and were not recorded in a baseline candidate.`
@@ -63012,9 +63067,11 @@ async function finish(options2) {
     { label: "Engine", value: "2b97cceea397f52d96587135d1ec01b74e426a43" }
   ];
   const emissionFailures = [];
-  if (inputs.jsonReportPath) {
-    attempt4(reporter, emissionFailures, "write the JSON report", () => writeJsonReport(options2, outcome));
-  }
+  const withFailures = (failures) => failures.length === 0 ? outcome : decideOutcome({
+    mode: inputs.mode,
+    newErrors: comparison.newCount,
+    infrastructureProblems: [...options2.problems, ...failures]
+  });
   await attemptAsync(reporter, emissionFailures, "write the job summary", () => reporter.writeSummary({ heading: "Spyglass analysis", rows, notes }));
   attempt4(reporter, emissionFailures, "publish the action outputs", () => {
     reporter.setOutput("new-errors", String(comparison.newCount));
@@ -63027,11 +63084,11 @@ async function finish(options2) {
     reporter.setOutput("unanalyzed-files", String(unanalyzedFiles));
     reporter.setOutput("duration-ms", String(durationMs));
   });
-  const finalOutcome = emissionFailures.length === 0 ? outcome : decideOutcome({
-    mode: inputs.mode,
-    newErrors: comparison.newCount,
-    infrastructureProblems: [...options2.problems, ...emissionFailures]
-  });
+  if (inputs.jsonReportPath) {
+    const outcomeSoFar = withFailures(emissionFailures);
+    attempt4(reporter, emissionFailures, "write the JSON report", () => writeJsonReport(options2, outcomeSoFar, emissionFailures));
+  }
+  const finalOutcome = withFailures(emissionFailures);
   if (finalOutcome.kind !== "success") {
     reporter.fail(finalOutcome.message);
   }
@@ -63056,7 +63113,7 @@ async function attemptAsync(reporter, failures, what, action) {
   }
 }
 var MIN_RETAINED_CORPUS_FRACTION = 0.5;
-function corpusSizeProblems(result, baseline) {
+function corpusSizeProblems(result, baseline, allowShrink, notes) {
   if (result.analyzedFiles === 0) {
     return [
       `no files were analyzed (the corpus walk found ${result.totalFiles}); the project root may be wrong, the files may all be excluded, or the analysis may not have run at all \u2014 a run that checked nothing cannot report that nothing is wrong`
@@ -63073,10 +63130,15 @@ function corpusSizeProblems(result, baseline) {
     );
   }
   const recorded = baseline.corpus.analyzedFiles;
-  if (recorded > 0 && result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
-    problems.push(
-      `only ${result.analyzedFiles} files were analyzed, against ${recorded} when the baseline was recorded; if the corpus really did shrink that much, regenerate the baseline with mode: write-baseline-candidate`
-    );
+  if (result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
+    const message2 = `only ${result.analyzedFiles} files were analyzed, against ${recorded} when the baseline was recorded`;
+    if (allowShrink) {
+      notes.push(`${message2}; accepted because allow-corpus-shrink is set.`);
+    } else {
+      problems.push(
+        `${message2}; if the corpus really did shrink that much, re-run with allow-corpus-shrink: true (which also lets mode: write-baseline-candidate produce a replacement baseline)`
+      );
+    }
   }
   return problems;
 }
@@ -63160,7 +63222,7 @@ function writeCandidate(options2) {
     problems.push(`the baseline candidate could not be written to ${inputs.candidatePath}: ` + describe2(e));
   }
 }
-function writeJsonReport(options2, outcome) {
+function writeJsonReport(options2, outcome, emissionFailures) {
   const { inputs, analysis, findings, comparison } = options2;
   if (!inputs.jsonReportPath) {
     return;
@@ -63176,7 +63238,7 @@ function writeJsonReport(options2, outcome) {
     projectRoot: inputs.projectRoot,
     generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
     outcome: { kind: outcome.kind, message: outcome.kind === "success" ? "" : outcome.message },
-    problems: options2.problems,
+    problems: [...options2.problems, ...emissionFailures],
     result: {
       analyzedFiles: analysis?.result.analyzedFiles ?? 0,
       totalFiles: analysis?.result.totalFiles ?? 0,

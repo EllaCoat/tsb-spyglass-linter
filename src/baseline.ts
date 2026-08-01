@@ -121,12 +121,35 @@ function validate(parsed: unknown): BaselineLoad {
 				+ `it must be an integer between 0 and ${MAX_FILE_COUNT}`,
 		}
 	}
-	for (const field of ['totalFiles', 'analyzedFiles'] as const) {
-		if (corpus[field] !== undefined && !isCount(corpus[field], MAX_FILE_COUNT)) {
-			return {
-				kind: 'invalid',
-				reason: `has an unusable corpus.${field} (${describeValue(corpus[field])})`,
-			}
+	// Required, not merely validated when present. A missing `analyzedFiles` used to read as `0`,
+	// and a recorded size of zero switches the corpus-shrink comparison off entirely — the one
+	// check that notices a corpus which quietly stopped being there. Every writer of schema
+	// version 1 emits both, so there is no older shape to stay compatible with.
+	const unusableCorpusField = (field: string, value: unknown): BaselineLoad => ({
+		kind: 'invalid',
+		reason: `has an unusable corpus.${field} (${describeValue(value)}); it must be an integer `
+			+ `between 1 and ${MAX_FILE_COUNT}`,
+	})
+	const totalFiles = corpus['totalFiles']
+	if (!isCount(totalFiles, MAX_FILE_COUNT) || totalFiles < 1) {
+		return unusableCorpusField('totalFiles', totalFiles)
+	}
+	const analyzedFiles = corpus['analyzedFiles']
+	if (!isCount(analyzedFiles, MAX_FILE_COUNT) || analyzedFiles < 1) {
+		return unusableCorpusField('analyzedFiles', analyzedFiles)
+	}
+	if (analyzedFiles > totalFiles) {
+		return {
+			kind: 'invalid',
+			reason: `records more analyzed files (${describeValue(analyzedFiles)}) than total files `
+				+ `(${describeValue(totalFiles)})`,
+		}
+	}
+	if (allowance > totalFiles) {
+		return {
+			kind: 'invalid',
+			reason: `allows ${describeValue(allowance)} unanalyzed files out of a recorded `
+				+ `${describeValue(totalFiles)}, which would accept any corpus at all`,
 		}
 	}
 
@@ -169,11 +192,7 @@ function validate(parsed: unknown): BaselineLoad {
 			fingerprintVersion: FINGERPRINT_VERSION,
 			engineSha: typeof parsed['engineSha'] === 'string' ? parsed['engineSha'] : '',
 			generatedAt: typeof parsed['generatedAt'] === 'string' ? parsed['generatedAt'] : '',
-			corpus: {
-				totalFiles: countOr(corpus['totalFiles'], 0),
-				analyzedFiles: countOr(corpus['analyzedFiles'], 0),
-				unanalyzedFilesAllowance: allowance,
-			},
+			corpus: { totalFiles, analyzedFiles, unanalyzedFilesAllowance: allowance },
 			entries,
 		},
 	}

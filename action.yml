@@ -22,9 +22,13 @@ inputs:
     required: false
     default: '.github/tsb-spyglass-baseline.json'
   mode:
-    description: 'check = compare against the baseline and fail on new errors. write-baseline-candidate = emit a candidate file and never fail. shadow = report everything but never fail.'
+    description: 'check = compare against the baseline and fail on new errors. write-baseline-candidate = emit a candidate file and never fail on diagnostics. shadow = report everything but never fail on diagnostics. All three still fail on an infrastructure problem, such as an analysis that covered no files.'
     required: false
     default: 'check'
+  allow-corpus-shrink:
+    description: 'Accept a corpus that analyzed far fewer files than the baseline recorded. Off by default: a corpus that halved is usually a broken analysis rather than a deletion. Set this only when the shrink is intended, and expect to regenerate the baseline afterwards.'
+    required: false
+    default: 'false'
   cache-root:
     description: 'Directory for the engine cache (vanilla data downloads and symbol tables). Defaults to the platform cache directory.'
     required: false

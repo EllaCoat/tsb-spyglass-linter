@@ -54,9 +54,17 @@ export async function run(
 	// Failures the engine considers recoverable only ever surface here. The most consequential is
 	// a dependency that could not be fetched: the vanilla data download is caught, logged, and
 	// stepped over, and the run then checks the corpus against an empty world — few diagnostics,
-	// all of them meaningless. Treating any error-level line as an infrastructure problem is the
+	// all of them meaningless. Treating an error-level line as an infrastructure problem is the
 	// only way to keep that from passing as a clean run.
-	problems.push(...engineErrorProblems(log.errorCount, log.errors))
+	problems.push(...engineErrorProblems(log.blockingErrorCount, log.blockingErrors))
+	if (log.cacheErrorCount > 0) {
+		// Reported, not failed: these happen after the diagnostics are published, so they cost the
+		// next run its warm cache and nothing else.
+		notes.push(
+			`The engine could not save its cache (${log.cacheErrorCount} error(s)); the analysis `
+				+ `itself completed. First: ${firstLine(log.cacheErrors[0] ?? '')}`,
+		)
+	}
 
 	if (!analysis) {
 		return finish({
@@ -92,7 +100,9 @@ export async function run(
 	const baseline = resolveBaseline(inputs, problems, notes)
 	const comparison = compareToBaseline(fingerprinted, baseline)
 
-	problems.push(...corpusSizeProblems(analysis.result, baseline))
+	problems.push(
+		...corpusSizeProblems(analysis.result, baseline, inputs.allowCorpusShrink, notes),
+	)
 	if (checkerFailedFiles > 0) {
 		notes.push(
 			`${checkerFailedFiles} file(s) had a checker failure; their diagnostics are partial and `
@@ -182,16 +192,24 @@ async function finish(options: FinishOptions): Promise<Outcome> {
 		{ label: 'Duration', value: `${(durationMs / 1000).toFixed(1)} s` },
 		{ label: 'Engine', value: __ENGINE_SHA__ },
 	]
-	// The report comes before the outputs, and each piece is attempted independently: a runner
-	// that cannot take one of them must not cost the run the others, and least of all the
-	// diagnostics somebody has to act on. What it must also not do is pass: a JSON report a later
-	// step reads, or an output another job branches on, that never got written is a wrong answer
-	// delivered silently, so the failures are collected and folded into the verdict below.
+	// Each piece is attempted independently: a runner that cannot take one of them must not cost
+	// the run the others, and least of all the diagnostics somebody has to act on. What it must
+	// also not do is pass — an output another job branches on that never got written is a wrong
+	// answer delivered silently — so the failures are collected and folded into the verdict.
+	//
+	// The JSON report is written last, and with the verdict those attempts produced. Written
+	// first, it would state `success` for a run that then failed to publish its outputs and went
+	// red, and a `continue-on-error` step reading the file would act on the wrong answer. Last, the
+	// only outcome it cannot describe is the failure to write itself — and then there is no file
+	// to mislead anyone.
 	const emissionFailures: string[] = []
-	if (inputs.jsonReportPath) {
-		attempt(reporter, emissionFailures, 'write the JSON report', () =>
-			writeJsonReport(options, outcome))
-	}
+	const withFailures = (failures: readonly string[]): Outcome =>
+		failures.length === 0 ? outcome : decideOutcome({
+			mode: inputs.mode,
+			newErrors: comparison.newCount,
+			infrastructureProblems: [...options.problems, ...failures],
+		})
+
 	await attemptAsync(reporter, emissionFailures, 'write the job summary', () =>
 		reporter.writeSummary({ heading: 'Spyglass analysis', rows, notes }))
 	attempt(reporter, emissionFailures, 'publish the action outputs', () => {
@@ -206,15 +224,15 @@ async function finish(options: FinishOptions): Promise<Outcome> {
 		reporter.setOutput('duration-ms', String(durationMs))
 	})
 
+	if (inputs.jsonReportPath) {
+		const outcomeSoFar = withFailures(emissionFailures)
+		attempt(reporter, emissionFailures, 'write the JSON report', () =>
+			writeJsonReport(options, outcomeSoFar, emissionFailures))
+	}
+
 	// Re-decided rather than patched: an emission failure is an infrastructure problem like any
 	// other, and running it through the same table keeps one place deciding what a failure means.
-	// The summary was already written and cannot mention this, which is why it is also logged.
-	const finalOutcome = emissionFailures.length === 0 ? outcome : decideOutcome({
-		mode: inputs.mode,
-		newErrors: comparison.newCount,
-		infrastructureProblems: [...options.problems, ...emissionFailures],
-	})
-
+	const finalOutcome = withFailures(emissionFailures)
 	if (finalOutcome.kind !== 'success') {
 		reporter.fail(finalOutcome.message)
 	}
@@ -272,8 +290,12 @@ const MIN_RETAINED_CORPUS_FRACTION = 0.5
 function corpusSizeProblems(
 	result: AnalysisRun['result'],
 	baseline: Baseline | undefined,
+	allowShrink: boolean,
+	notes: string[],
 ): string[] {
 	if (result.analyzedFiles === 0) {
+		// Not waivable by `allow-corpus-shrink`: that input says how much smaller a corpus may
+		// legitimately get, and no corpus legitimately gets to nothing.
 		return [
 			`no files were analyzed (the corpus walk found ${result.totalFiles}); the project root `
 				+ 'may be wrong, the files may all be excluded, or the analysis may not have run at '
@@ -296,12 +318,23 @@ function corpusSizeProblems(
 	}
 
 	const recorded = baseline.corpus.analyzedFiles
-	if (recorded > 0 && result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
-		problems.push(
-			`only ${result.analyzedFiles} files were analyzed, against ${recorded} when the `
-				+ 'baseline was recorded; if the corpus really did shrink that much, regenerate the '
-				+ 'baseline with mode: write-baseline-candidate',
-		)
+	if (result.analyzedFiles < recorded * MIN_RETAINED_CORPUS_FRACTION) {
+		// The waiver is an input rather than an exemption for `write-baseline-candidate`, because
+		// the advice this failure used to give — regenerate the baseline — ran into the very check
+		// it was advising around, in that mode too. Someone has to state that the shrink is
+		// intended; letting the candidate mode imply it would allow a broken run to quietly
+		// produce the baseline that legitimizes itself.
+		const message = `only ${result.analyzedFiles} files were analyzed, against ${recorded} `
+			+ 'when the baseline was recorded'
+		if (allowShrink) {
+			notes.push(`${message}; accepted because allow-corpus-shrink is set.`)
+		} else {
+			problems.push(
+				`${message}; if the corpus really did shrink that much, re-run with `
+					+ 'allow-corpus-shrink: true (which also lets mode: write-baseline-candidate '
+					+ 'produce a replacement baseline)',
+			)
+		}
 	}
 	return problems
 }
@@ -434,7 +467,11 @@ function writeCandidate(options: WriteCandidateOptions): void {
 	}
 }
 
-function writeJsonReport(options: FinishOptions, outcome: Outcome): void {
+function writeJsonReport(
+	options: FinishOptions,
+	outcome: Outcome,
+	emissionFailures: readonly string[],
+): void {
 	const { inputs, analysis, findings, comparison } = options
 	if (!inputs.jsonReportPath) {
 		return
@@ -451,7 +488,7 @@ function writeJsonReport(options: FinishOptions, outcome: Outcome): void {
 		projectRoot: inputs.projectRoot,
 		generatedAt: new Date().toISOString(),
 		outcome: { kind: outcome.kind, message: outcome.kind === 'success' ? '' : outcome.message },
-		problems: options.problems,
+		problems: [...options.problems, ...emissionFailures],
 		result: {
 			analyzedFiles: analysis?.result.analyzedFiles ?? 0,
 			totalFiles: analysis?.result.totalFiles ?? 0,

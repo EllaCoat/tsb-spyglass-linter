@@ -8,7 +8,7 @@
  *
  * Consumers of the action never run this: they run the committed bundle.
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import url from 'node:url'
@@ -52,7 +52,10 @@ const DIAGNOSTIC = /^(?<file>[^()]+)\(\d+,\d+\): error TS\d+: /
  * one a previous build left behind, so a genuine compile error in, say, `packages/core/src` would
  * have been stepped over and the stale bundle shipped.
  */
-export function classifyBuildOutput(output, requiredPackages = REQUIRED_PACKAGES) {
+export function classifyBuildOutput(
+	output,
+	{ requiredPackages = REQUIRED_PACKAGES, vendorDir = vendor } = {},
+) {
 	const tolerated = []
 	const fatal = []
 	for (const raw of output.split('\n')) {
@@ -60,13 +63,14 @@ export function classifyBuildOutput(output, requiredPackages = REQUIRED_PACKAGES
 		if (!/\berror TS\d+:/.test(line)) {
 			continue
 		}
-		const file = DIAGNOSTIC.exec(line)?.groups?.file.split('\\').join('/')
-		if (file === undefined) {
+		const rawFile = DIAGNOSTIC.exec(line)?.groups?.file
+		if (rawFile === undefined) {
 			// A diagnostic with no file attached is a whole-project failure — a missing tsconfig
 			// reference, a project skipped because its dependency failed — never a per-file one.
 			fatal.push(line)
 			continue
 		}
+		const file = normalizeDiagnosticPath(rawFile, vendorDir)
 		const pkg = /^packages\/([^/]+)\//.exec(file)?.[1]
 		const inTestDirectory = /^packages\/[^/]+\/test\//.test(file)
 		if (inTestDirectory || (pkg !== undefined && !requiredPackages.includes(pkg))) {
@@ -78,27 +82,136 @@ export function classifyBuildOutput(output, requiredPackages = REQUIRED_PACKAGES
 	return { tolerated, fatal }
 }
 
+/**
+ * A diagnostic's path as a forward-slashed path relative to the submodule root.
+ *
+ * Both halves matter for the classification above. Without resolving `.` and `..`, a path such as
+ * `packages/core/test/../src/index.ts` matches the `test/` rule while actually pointing at code
+ * that ships; and without making absolute paths relative, a compiler that reports absolute paths
+ * would put every diagnostic outside `packages/…` and turn the known-tolerable ones fatal. A path
+ * that resolves to somewhere outside the submodule keeps its leading `..` and matches no rule,
+ * which lands it in the fatal group — the safe side.
+ */
+function normalizeDiagnosticPath(file, vendorDir) {
+	const forward = file.split('\\').join('/')
+	const relative = path.posix.isAbsolute(forward) || path.isAbsolute(forward)
+		? path.relative(vendorDir, forward).split(path.sep).join('/')
+		: forward
+	return path.posix.normalize(relative)
+}
+
 function run(command, args) {
 	console.log(`\n$ ${command} ${args.join(' ')}  (in vendor/Spyglass)`)
 	execFileSync(command, args, { cwd: vendor, stdio: 'inherit' })
 }
 
-/** Same, but the output is needed for {@link classifyBuildOutput} rather than only for a human. */
+/**
+ * Same, but the output is needed for {@link classifyBuildOutput} rather than only for a human.
+ *
+ * `spawnSync` rather than `execFileSync` because how the process ended has to survive as data. A
+ * compiler that reported diagnostics and one that was killed by the OOM killer, crashed, or
+ * overflowed the output buffer all reach a `catch` block the same way, and the distinction cannot
+ * be recovered from the output afterwards: an out-of-buffer run is one whose remaining
+ * diagnostics — including any fatal one — were never seen.
+ *
+ * @returns `abnormal` is a description when the process did not run to a normal exit, `undefined`
+ * when it did. `status` is meaningful only in the latter case.
+ */
 function runCapturing(command, args) {
 	console.log(`\n$ ${command} ${args.join(' ')}  (in vendor/Spyglass)`)
-	try {
-		const stdout = execFileSync(command, args, {
-			cwd: vendor,
-			encoding: 'utf8',
-			stdio: ['ignore', 'pipe', 'pipe'],
-		})
-		return { status: 0, output: stdout }
-	} catch (e) {
-		return { status: e.status ?? 1, output: `${e.stdout ?? ''}${e.stderr ?? ''}` }
+	const result = spawnSync(command, args, {
+		cwd: vendor,
+		encoding: 'utf8',
+		// Generous next to the ~100 diagnostics a healthy build prints, so that hitting it means
+		// something went wrong rather than that the engine got chattier.
+		maxBuffer: 64 * 1024 * 1024,
+	})
+	return {
+		status: result.status,
+		abnormal: describeAbnormalExit(result),
+		output: `${result.stdout ?? ''}${result.stderr ?? ''}`,
+	}
+}
+
+/**
+ * Why a `spawnSync` result is not a compiler that ran and reported, or `undefined` when it is.
+ *
+ * @param result A `spawnSync` return value: `{ error, signal, status }`.
+ */
+export function describeAbnormalExit(result) {
+	if (result.error) {
+		// `ENOBUFS` when the output outgrew `maxBuffer` — the dangerous one, because the output is
+		// then truncated and a fatal diagnostic can be sitting in the part that was cut off —
+		// `ENOENT` when the toolchain is not there, and so on.
+		return `the compiler could not be run to completion: ${result.error.message}`
+	}
+	if (result.signal) {
+		return `the compiler was killed by ${result.signal}`
+	}
+	if (typeof result.status !== 'number') {
+		return 'the compiler exited without a status code'
+	}
+	return undefined
+}
+
+/**
+ * Fixed cases for the two functions that decide whether a failed compile is shippable.
+ *
+ * They run on every build rather than living in a test file because the repository has no test
+ * runner and no CI step that would execute one, and an unexecuted test is a comment that looks
+ * like a guarantee. The build is where the classification matters, so the check sits in its path:
+ * if these stop holding, the engine build fails and nobody ships on a classifier that has drifted.
+ */
+function selfCheck() {
+	const V = `${vendor}/`
+	const cases = [
+		['packages/core/src/index.ts(1,1): error TS2322: x', 'fatal'],
+		['packages/core/test/utils.ts(1,1): error TS2307: x', 'tolerated'],
+		['packages/playground/src/index.ts(1,1): error TS2307: x', 'tolerated'],
+		// `..` must be resolved before the directory is judged, in both directions.
+		['packages/core/test/../src/index.ts(1,1): error TS2322: x', 'fatal'],
+		['packages/playground/../core/src/index.ts(1,1): error TS2322: x', 'fatal'],
+		[`${V}packages/core/test/utils.ts(1,1): error TS2307: x`, 'tolerated'],
+		[`${V}packages/core/src/index.ts(1,1): error TS2322: x`, 'fatal'],
+		['/elsewhere/index.ts(1,1): error TS2322: x', 'fatal'],
+		['packages\\mcdoc\\src\\index.ts(1,1): error TS1005: x', 'fatal'],
+		['error TS6053: File not found.', 'fatal'],
+		['Building packages...', 'neither'],
+	]
+	const failures = []
+	for (const [line, expected] of cases) {
+		const { tolerated, fatal } = classifyBuildOutput(line)
+		const actual = fatal.length > 0 ? 'fatal' : tolerated.length > 0 ? 'tolerated' : 'neither'
+		if (actual !== expected) {
+			failures.push(`expected ${expected}, got ${actual}: ${line}`)
+		}
+	}
+
+	const exits = [
+		[{ error: new Error('ENOBUFS'), status: null, signal: 'SIGTERM' }, true],
+		[{ status: null, signal: 'SIGKILL' }, true],
+		[{ status: null, signal: null }, true],
+		[{ status: 2, signal: null }, false],
+		[{ status: 0, signal: null }, false],
+	]
+	for (const [result, expectAbnormal] of exits) {
+		if ((describeAbnormalExit(result) !== undefined) !== expectAbnormal) {
+			failures.push(`exit classification wrong for ${JSON.stringify(result)}`)
+		}
+	}
+
+	if (failures.length > 0) {
+		console.error('\nThe build-output classifier is not behaving as specified:')
+		for (const failure of failures) {
+			console.error(`  ${failure}`)
+		}
+		process.exit(1)
 	}
 }
 
 function main() {
+	selfCheck()
+
 	if (!fs.existsSync(path.join(vendor, 'package.json'))) {
 		console.error(
 			`The Spyglass submodule is missing at ${vendor}.\n`
@@ -109,12 +222,28 @@ function main() {
 
 	run('pnpm', ['install', '--frozen-lockfile'])
 
+	// Removed before the compile, so that the existence check at the end proves this run produced
+	// them. Left in place, a previous build's `lib/` satisfies that check no matter how badly this
+	// one goes, which is the "stale output adopted as fresh" hole in a different shape: the
+	// compiler cannot fail its way into shipping last week's engine if there is nothing to ship.
+	for (const p of REQUIRED_PACKAGES) {
+		fs.rmSync(path.join(vendor, 'packages', p, 'lib'), { recursive: true, force: true })
+	}
+
 	// The engine's own `build` script also builds its VS Code extension and playground, neither of
 	// which this action uses. What those two depend on is the library compile, which the engine
 	// declares as `build:packages` — but only as a wireit node, not as an npm script, so
 	// `pnpm run build:packages` does not exist. Its command is invoked directly instead.
-	const { status, output } = runCapturing('pnpm', ['exec', 'tsgo', '-b', 'packages'])
+	const { status, abnormal, output } = runCapturing('pnpm', ['exec', 'tsgo', '-b', 'packages'])
 	process.stdout.write(output)
+
+	// Checked before the diagnostics and independently of them. A process that did not finish
+	// normally printed however much it managed to, and a tolerable diagnostic in that fragment
+	// says nothing about the ones that never made it out.
+	if (abnormal !== undefined) {
+		console.error(`\nThe engine did not compile: ${abnormal}`)
+		process.exit(1)
+	}
 
 	const { tolerated, fatal } = classifyBuildOutput(output)
 	if (fatal.length > 0) {
@@ -129,7 +258,6 @@ function main() {
 		process.exit(1)
 	}
 	if (status !== 0 && tolerated.length === 0) {
-		// Non-zero with nothing to attribute it to: a crash, a missing tool, an out-of-memory kill.
 		console.error(`\nThe compiler exited ${status} without reporting a diagnostic.`)
 		process.exit(1)
 	}
