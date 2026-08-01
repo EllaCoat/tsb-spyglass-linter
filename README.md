@@ -35,7 +35,16 @@ replaces was bypassed in practice more than a hundred times a year.
 `new-errors`, `known-errors`, `stale-baseline-entries`, `warnings`, `information`,
 `analyzed-files`, `total-files`, `unanalyzed-files`, `duration-ms`. Every diagnostic is printed to
 the step log as `path:line:column severity message`; the job summary carries counts only, and
-`json-report` writes the whole result as JSON when a later step needs to read it.
+`json-report` writes the result as JSON when a later step needs to read it.
+
+Files the corpus walk found but the analysis did not cover are broken down by reason: a Spyglass
+configuration file, never published, a checker that threw, or a check that never ran. They do not
+mean the same thing — one is routine and the rest say diagnostics are missing — and a single count
+lets one hide another. The step log names up to 50 of them with their URIs, the job summary carries
+one count per reason, and `json-report` lists up to 1000 under `coverage`, with `unanalyzedOmitted`
+stating how many were left out. An unanalyzed file is reported and the run still passes; a breakdown
+that disagrees with the engine's own counts is an infrastructure failure, because the action can no
+longer say which files went unchecked.
 
 Errors and warnings become GitHub annotations — new errors as `error`, errors already in the
 baseline as `notice`. Information and hints are not annotated: one corpus reports 777 of them and

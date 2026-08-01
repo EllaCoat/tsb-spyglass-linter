@@ -18,6 +18,12 @@
 		// esbuild produces the shipped bundle; tsc is only here to type-check.
 		"noEmit": true,
 
+		// For the test files alone. They are run by Node's test runner straight from source, and
+		// Node's type stripping erases annotations without rewriting specifiers — a `.js` extension
+		// there would be resolved literally and not found. The sources that make up the bundle keep
+		// writing `.js`, which is what `NodeNext` and esbuild both expect.
+		"allowImportingTsExtensions": true,
+
 		// The engine is a submodule rather than a dependency, so its types are resolved from the
 		// built `lib/` output directly. `scripts/build.mjs` performs the matching resolution for
 		// the bundle through esbuild's `nodePaths`. TypeScript 7 removed `baseUrl`, so these are

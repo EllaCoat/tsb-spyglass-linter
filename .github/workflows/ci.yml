@@ -38,6 +38,10 @@ jobs:
       - name: Type-check
         run: pnpm run typecheck
 
+      # Runs the sources directly through Node's own runner, so it needs no build step ahead of it.
+      - name: Test
+        run: pnpm test
+
       # The action runs the committed bundle, so a source change pushed without rebuilding would
       # otherwise ship silently.
       - name: Verify committed bundle is current

@@ -62752,11 +62752,16 @@ async function analyzeCorpus(options2) {
     }
   });
   const byUri = /* @__PURE__ */ new Map();
+  const analyzePublishes = /* @__PURE__ */ new Map();
   let collecting = false;
+  let analyzing = false;
   let events = 0;
   service.project.on("documentErrored", ({ errors, uri, checkOutcome }) => {
     if (!collecting) {
       return;
+    }
+    if (analyzing) {
+      analyzePublishes.set(uri, checkOutcome);
     }
     events += 1;
     byUri.set(uri, {
@@ -62775,6 +62780,7 @@ async function analyzeCorpus(options2) {
   collecting = true;
   const tStart = Date.now();
   let result;
+  let corpusFiles = [];
   let initMs = 0;
   let readyMs = 0;
   let analyzeMs = 0;
@@ -62793,9 +62799,12 @@ async function analyzeCorpus(options2) {
     readyMs = Date.now() - tReady;
     const tAnalyze = Date.now();
     const analyzeOptions = options2.onProgress ? { onProgress: options2.onProgress } : {};
+    corpusFiles = listCorpusFiles(service.project);
+    analyzing = true;
     result = await service.project.analyzeProject(analyzeOptions);
     analyzeMs = Date.now() - tAnalyze;
   } finally {
+    analyzing = false;
     collecting = false;
     try {
       await service.project.close();
@@ -62810,9 +62819,17 @@ async function analyzeCorpus(options2) {
     result,
     timings: { initMs, readyMs, analyzeMs, totalMs: Date.now() - tStart },
     publishedUris: byUri.size,
-    events
+    events,
+    corpusFiles,
+    analyzePublishes
   };
 }
+function listCorpusFiles(project) {
+  return [...new Set(project.getTrackedFiles().map((uri) => project.normalizeUri(uri)))].filter(
+    (uri) => project.projectRoots.some((root) => fileUtil.isSubUriOf(uri, root)) && !project.shouldExclude(uri)
+  ).sort(project.meta.uriSorter);
+}
+var isConfigFileUri = ConfigService.isConfigFile;
 
 // src/compare.ts
 function compareToBaseline(errors, baseline) {
@@ -62851,6 +62868,94 @@ function compareToBaseline(errors, baseline) {
     staleEntryCount: stale.length,
     staleOccurrenceCount: stale.reduce((sum, s) => sum + s.missing, 0)
   };
+}
+
+// src/coverage.ts
+var MAX_NAMED_UNRECOGNIZED_OUTCOMES = 3;
+var UNANALYZED_REASONS = [
+  "config-file",
+  "never-published",
+  "checker-failed",
+  "check-not-run"
+];
+function buildCoverage(input) {
+  const counts = {
+    "config-file": 0,
+    "never-published": 0,
+    "checker-failed": 0,
+    "check-not-run": 0
+  };
+  const unanalyzed = [];
+  const unrecognized = [];
+  let analyzed = 0;
+  for (const uri of input.corpusFiles) {
+    const outcome = input.analyzePublishes.get(uri);
+    let reason;
+    switch (outcome) {
+      case "complete":
+        analyzed += 1;
+        continue;
+      case "failed":
+        reason = "checker-failed";
+        break;
+      case "not-run":
+        reason = "check-not-run";
+        break;
+      case void 0:
+        reason = input.isConfigFile(uri) ? "config-file" : "never-published";
+        break;
+      default: {
+        const unhandled = outcome;
+        unrecognized.push({ uri, outcome: String(unhandled) });
+        continue;
+      }
+    }
+    counts[reason] += 1;
+    unanalyzed.push({ uri, reason });
+  }
+  const discrepancies = [];
+  if (unrecognized.length > 0) {
+    const named = unrecognized.slice(0, MAX_NAMED_UNRECOGNIZED_OUTCOMES).map(({ uri, outcome }) => `${uri} (${outcome})`);
+    if (unrecognized.length > named.length) {
+      named.push(`and ${unrecognized.length - named.length} more`);
+    }
+    discrepancies.push(
+      `${unrecognized.length} file(s) published a check outcome this action does not recognize, so no reason could be assigned to them: ${named.join(", ")}`
+    );
+  }
+  if (input.corpusFiles.length !== input.totalFiles) {
+    discrepancies.push(
+      `the corpus file list was rebuilt as ${input.corpusFiles.length} file(s), but the engine reported ${input.totalFiles}; the unanalyzed breakdown is describing a different set of files than the analysis walked`
+    );
+  }
+  if (analyzed !== input.analyzedFiles) {
+    discrepancies.push(
+      `${analyzed} file(s) published a completed check during the analysis, but the engine counted ${input.analyzedFiles} as analyzed`
+    );
+  }
+  const expectedUnanalyzed = input.totalFiles - input.analyzedFiles;
+  if (unanalyzed.length !== expectedUnanalyzed) {
+    discrepancies.push(
+      `the unanalyzed breakdown accounts for ${unanalyzed.length} file(s), but the engine left ${expectedUnanalyzed} unanalyzed`
+    );
+  }
+  return {
+    analyzed,
+    unanalyzed,
+    counts,
+    reconciled: discrepancies.length === 0,
+    discrepancies
+  };
+}
+function formatUnanalyzedCounts(counts) {
+  return UNANALYZED_REASONS.map((reason) => `${reason}: ${counts[reason]}`).join(", ");
+}
+function formatUnanalyzedFiles(files, limit) {
+  const lines = files.slice(0, limit).map((file9) => `  ${file9.reason} ${file9.uri}`);
+  if (files.length > limit) {
+    lines.push(`  and ${files.length - limit} more`);
+  }
+  return lines;
 }
 
 // src/diagnostics.ts
@@ -62954,6 +63059,8 @@ function decideOutcome({ mode, newErrors, infrastructureProblems }) {
 
 // src/run.ts
 var MAX_QUOTED_ENGINE_ERRORS = 5;
+var MAX_LOGGED_UNANALYZED_URIS = 50;
+var MAX_REPORTED_UNANALYZED_URIS = 1e3;
 async function run(inputs, reporter, env2) {
   const problems = [];
   const notes = [];
@@ -62989,6 +63096,7 @@ async function run(inputs, reporter, env2) {
       inputs,
       env: env2,
       analysis: void 0,
+      coverage: void 0,
       findings: [],
       comparison: emptyComparison(),
       problems,
@@ -63002,6 +63110,14 @@ async function run(inputs, reporter, env2) {
   const severities = countBySeverity(findings);
   const unanalyzedFiles = analysis.result.totalFiles - analysis.result.analyzedFiles;
   const checkerFailedFiles = analysis.documents.filter((d) => d.checkOutcome === "failed").length;
+  const coverage = buildCoverage({
+    corpusFiles: analysis.corpusFiles,
+    analyzePublishes: analysis.analyzePublishes,
+    isConfigFile: isConfigFileUri,
+    totalFiles: analysis.result.totalFiles,
+    analyzedFiles: analysis.result.analyzedFiles
+  });
+  problems.push(...coverage.discrepancies);
   reporter.log("");
   reporter.log(`diagnostics (${findings.length}):`);
   for (const finding of findings) {
@@ -63019,6 +63135,12 @@ async function run(inputs, reporter, env2) {
       `${checkerFailedFiles} file(s) had a checker failure; their diagnostics are partial and were not recorded in a baseline candidate.`
     );
   }
+  const unexpectedUnanalyzed = coverage.unanalyzed.filter((file9) => file9.reason !== "config-file");
+  if (unexpectedUnanalyzed.length > 0) {
+    notes.push(
+      `${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a configuration file; some or all of their diagnostics are missing from this report \u2014 a file whose checker threw published a subset of its own, and one that was never checked published none. The full breakdown, configuration file included, is ${formatUnanalyzedCounts(coverage.counts)}. The step log names up to ${MAX_LOGGED_UNANALYZED_URIS} of them, and the JSON report up to ${MAX_REPORTED_UNANALYZED_URIS}.`
+    );
+  }
   if (externalDiagnostics > 0) {
     notes.push(
       `${externalDiagnostics} diagnostic(s) were reported against files outside the corpus (vanilla data or a dependency) and are not part of this report.`
@@ -63032,13 +63154,29 @@ async function run(inputs, reporter, env2) {
   reporter.log(
     `analyzed ${analysis.result.analyzedFiles}/${analysis.result.totalFiles} files (${unanalyzedFiles} not analyzed), cancelled=${analysis.result.cancelled}`
   );
+  if (coverage.unanalyzed.length > 0) {
+    reporter.log(`not analyzed by reason (${formatUnanalyzedCounts(coverage.counts)}):`);
+    for (const line of formatUnanalyzedFiles(coverage.unanalyzed, MAX_LOGGED_UNANALYZED_URIS)) {
+      reporter.log(line);
+    }
+  }
   reporter.log(
     `errors ${severities[1]} (new ${comparison.newCount}, known ${comparison.knownCount}), warnings ${severities[2]}, information ${severities[3]}, hints ${severities[4]}`
   );
-  return finish({ reporter, inputs, env: env2, analysis, findings, comparison, problems, notes });
+  return finish({
+    reporter,
+    inputs,
+    env: env2,
+    analysis,
+    coverage,
+    findings,
+    comparison,
+    problems,
+    notes
+  });
 }
 async function finish(options2) {
-  const { reporter, inputs, env: env2, analysis, findings, comparison } = options2;
+  const { reporter, inputs, env: env2, analysis, coverage, findings, comparison } = options2;
   const severities = countBySeverity(findings);
   const totalFiles = analysis?.result.totalFiles ?? 0;
   const analyzedFiles = analysis?.result.analyzedFiles ?? 0;
@@ -63070,6 +63208,13 @@ async function finish(options2) {
     { label: "Hints", value: String(severities[4]) },
     { label: "Files analyzed", value: `${analyzedFiles} / ${totalFiles}` },
     { label: "Files not analyzed", value: String(unanalyzedFiles) },
+    // The count above split by reason: four rows regardless of corpus size, and the whole of
+    // what the summary says about the subject. The URIs stay in the step log and the JSON
+    // report, where there is no 1 MiB budget to spend on them.
+    ...coverage ? UNANALYZED_REASONS.map((reason) => ({
+      label: `Not analyzed: ${reason}`,
+      value: String(coverage.counts[reason])
+    })) : [],
     { label: "Duration", value: `${(durationMs / 1e3).toFixed(1)} s` },
     { label: "Engine", value: "2b97cceea397f52d96587135d1ec01b74e426a43" }
   ];
@@ -63235,7 +63380,7 @@ function writeCandidate(options2) {
   }
 }
 function writeJsonReport(options2, outcome, emissionFailures) {
-  const { inputs, analysis, findings, comparison } = options2;
+  const { inputs, analysis, coverage, findings, comparison } = options2;
   if (!inputs.jsonReportPath) {
     return;
   }
@@ -63259,6 +63404,22 @@ function writeJsonReport(options2, outcome, emissionFailures) {
       publishedUris: analysis?.publishedUris ?? 0,
       events: analysis?.events ?? 0
     },
+    // `null` rather than an empty breakdown when there was no analysis: zero unanalyzed files
+    // and no idea how many there were are different answers, and a reader that cannot tell them
+    // apart would report a run that never started as fully covered.
+    coverage: coverage ? {
+      reconciled: coverage.reconciled,
+      discrepancies: coverage.discrepancies,
+      analyzed: coverage.analyzed,
+      counts: coverage.counts,
+      unanalyzed: coverage.unanalyzed.slice(0, MAX_REPORTED_UNANALYZED_URIS),
+      // Named rather than left to be inferred from a truncated array, which is the kind of
+      // silent shortfall this report exists to avoid.
+      unanalyzedOmitted: Math.max(
+        0,
+        coverage.unanalyzed.length - MAX_REPORTED_UNANALYZED_URIS
+      )
+    } : null,
     timings: analysis?.timings ?? { initMs: 0, readyMs: 0, analyzeMs: 0, totalMs: 0 },
     counts: {
       errors: severities[1],
