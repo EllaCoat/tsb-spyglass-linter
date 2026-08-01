@@ -63112,7 +63112,7 @@ async function run(inputs, reporter, env2) {
   const unexpectedUnanalyzed = coverage.unanalyzed.filter((file9) => file9.reason !== "config-file");
   if (unexpectedUnanalyzed.length > 0) {
     notes.push(
-      `${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a configuration file (${formatUnanalyzedCounts(coverage.counts)}); whatever those files contain is absent from this report. The step log names them.`
+      `${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a configuration file (${formatUnanalyzedCounts(coverage.counts)}); whatever those files contain is absent from this report. The step log names up to ${MAX_LOGGED_UNANALYZED_URIS} of them, and the JSON report up to ${MAX_REPORTED_UNANALYZED_URIS}.`
     );
   }
   if (externalDiagnostics > 0) {

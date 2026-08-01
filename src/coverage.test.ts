@@ -9,6 +9,15 @@ import { decideOutcome } from './outcome.ts'
 // literally here and not found. The modules imported above are the two that reach no engine
 // package, which is what lets this file run without the bundler that resolves `@spyglassmc/*`.
 
+// What that leaves outside these tests is worth stating plainly. `analyzer.ts` builds both inputs
+// `buildCoverage` reads — the rebuilt file list, and the publish record scoped to the analysis pass
+// — and `run.ts` is what carries a broken identity into `problems` and holds back the baseline
+// candidate. Both import the engine, so neither runs here: handing `buildCoverage` a synthetic map
+// proves the classification, not that the map was collected over the right window. That half is
+// covered by running the action against the two production corpora, where the same identities are
+// checked against counts the engine produced on its own — which is why a release cannot rely on
+// this file alone.
+
 const ROOT = 'file:///corpus/'
 
 /**

@@ -154,7 +154,9 @@ export async function run(
 		notes.push(
 			`${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a `
 				+ `configuration file (${formatUnanalyzedCounts(coverage.counts)}); whatever those files `
-				+ 'contain is absent from this report. The step log names them.',
+				+ `contain is absent from this report. The step log names up to `
+				+ `${MAX_LOGGED_UNANALYZED_URIS} of them, and the JSON report up to `
+				+ `${MAX_REPORTED_UNANALYZED_URIS}.`,
 		)
 	}
 	if (externalDiagnostics > 0) {

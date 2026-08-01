@@ -14,8 +14,8 @@
 		"build:engine": "node scripts/build-engine.mjs",
 		"build": "node scripts/build.mjs",
 		"check-dist": "node scripts/check-dist.mjs",
-		"//test": "Node's own runner over the TypeScript sources, with no transpile step and no test dependency: the modules under test import no engine package, and the engine is resolved by a bundler plugin that does not exist outside a build. Matched by a glob rather than by naming the directory, because `node --test src/` on Node 22 executes that path as a module instead of searching it.",
-		"test": "node --test src/*.test.ts",
+		"//test": "Node's own runner over the TypeScript sources, with no transpile step and no test dependency: the modules under test import no engine package, and the engine is resolved by a bundler plugin that does not exist outside a build. Matched by a glob rather than by naming the directory, because `node --test src/` on Node 22 executes that path as a module instead of searching it. The strip-types flag is passed explicitly because type stripping is only on by default from 22.18, and `engines.node` admits 22.15; later versions still accept the flag without a warning.",
+		"test": "node --experimental-strip-types --test src/*.test.ts",
 		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": {
