@@ -24,16 +24,31 @@ if (!fs.existsSync(path.join(vendor, 'package.json'))) {
 	process.exit(1)
 }
 
-function run(command, args) {
+function run(command, args, { tolerateFailure = false } = {}) {
 	console.log(`\n$ ${command} ${args.join(' ')}  (in vendor/Spyglass)`)
-	execFileSync(command, args, { cwd: vendor, stdio: 'inherit' })
+	try {
+		execFileSync(command, args, { cwd: vendor, stdio: 'inherit' })
+	} catch (e) {
+		if (!tolerateFailure) {
+			throw e
+		}
+		console.log(`\n(exit ${e.status}; continuing — the check below decides)`)
+	}
 }
 
 run('pnpm', ['install', '--frozen-lockfile'])
-// `build` also builds the VS Code extension and the playground, neither of which this action
-// uses, and the extension's build does not resolve its workspace imports in a fresh checkout.
-// `build:packages` is the library compile those two depend on, and it is all that is needed here.
-run('pnpm', ['run', 'build:packages'])
+// The engine's own `build` script also builds its VS Code extension and playground, neither of
+// which this action uses. What those two depend on is the library compile, which the engine
+// declares as `build:packages` — but only as a wireit node, not as an npm script, so
+// `pnpm run build:packages` does not exist. Its command is invoked directly instead.
+//
+// That compile covers each package's `test/` as well, and those files import their own package by
+// name (`@spyglassmc/core` from inside `packages/core/test/`). pnpm does not link a package into
+// itself and the engine declares no `exports`, so the self-references do not resolve and the
+// compile exits non-zero while still emitting every `lib/` this action needs. Rather than treat
+// that as a build failure — the fix would have to land in the engine repository, which is pinned
+// and out of scope here — the emitted output is what gets verified.
+run('pnpm', ['exec', 'tsgo', '-b', 'packages'], { tolerateFailure: true })
 
 const required = [
 	'core',
