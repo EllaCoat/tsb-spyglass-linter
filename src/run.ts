@@ -1,11 +1,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AnalysisRun } from './analyzer.js'
-import { analyzeCorpus, defaultCacheRoot, EngineLog } from './analyzer.js'
+import { analyzeCorpus, defaultCacheRoot, EngineLog, isConfigFileUri } from './analyzer.js'
 import type { Baseline } from './baseline.js'
 import { buildBaseline, loadBaseline, writeBaseline } from './baseline.js'
 import type { Comparison } from './compare.js'
 import { compareToBaseline } from './compare.js'
+import type { Coverage } from './coverage.js'
+import {
+	buildCoverage,
+	formatUnanalyzedCounts,
+	formatUnanalyzedFiles,
+	UNANALYZED_REASONS,
+} from './coverage.js'
 import type { Finding } from './diagnostics.js'
 import { countBySeverity, escapeMessage, formatFinding, toFindings } from './diagnostics.js'
 import type { Fingerprinted } from './fingerprint.js'
@@ -18,6 +25,19 @@ import { severityName } from './severity.js'
 
 /** How many engine error lines are quoted before the rest are summarized as a count. */
 const MAX_QUOTED_ENGINE_ERRORS = 5
+
+/**
+ * How many unanalyzed URIs the step log names. The listing is there to identify a handful of
+ * unexpected files; a run that analyzed nothing would otherwise print the entire corpus.
+ */
+const MAX_LOGGED_UNANALYZED_URIS = 50
+
+/**
+ * How many unanalyzed URIs reach the JSON report. Far higher than the log's limit, because the
+ * report is read by tools rather than scrolled, but still bounded: the file is an artifact somebody
+ * downloads.
+ */
+const MAX_REPORTED_UNANALYZED_URIS = 1000
 
 export async function run(
 	inputs: Inputs,
@@ -72,6 +92,7 @@ export async function run(
 			inputs,
 			env,
 			analysis: undefined,
+			coverage: undefined,
 			findings: [],
 			comparison: emptyComparison(),
 			problems,
@@ -87,6 +108,21 @@ export async function run(
 	const severities = countBySeverity(findings)
 	const unanalyzedFiles = analysis.result.totalFiles - analysis.result.analyzedFiles
 	const checkerFailedFiles = analysis.documents.filter((d) => d.checkOutcome === 'failed').length
+	const coverage = buildCoverage({
+		corpusFiles: analysis.corpusFiles,
+		analyzePublishes: analysis.analyzePublishes,
+		isConfigFile: isConfigFileUri,
+		totalFiles: analysis.result.totalFiles,
+		analyzedFiles: analysis.result.analyzedFiles,
+	})
+	// An unanalyzed file is reported and passed; a breakdown that disagrees with the engine is not.
+	// The two are different claims: the first says a file went unchecked and names it, the second
+	// says this action can no longer tell which files went unchecked — and it reaches that state by
+	// the engine submodule moving underneath a classification derived from its source. Failing here
+	// makes an engine bump ask for the follow-up it needs, instead of leaving a listing that reads
+	// as authoritative while quietly no longer being one. Raised before the baseline candidate is
+	// written, so a run in that mode produces nothing from a corpus it cannot describe.
+	problems.push(...coverage.discrepancies)
 
 	reporter.log('')
 	reporter.log(`diagnostics (${findings.length}):`)
@@ -109,6 +145,18 @@ export async function run(
 				+ 'were not recorded in a baseline candidate.',
 		)
 	}
+	// Independent of the allowance, and that is the point of it. The allowance is a single number
+	// that a configuration file already consumes on most corpora, so a file that went unchecked for
+	// any other reason fits inside it without being mentioned anywhere. This note is what makes the
+	// remainder visible while the verdict stays unchanged.
+	const unexpectedUnanalyzed = coverage.unanalyzed.filter((file) => file.reason !== 'config-file')
+	if (unexpectedUnanalyzed.length > 0) {
+		notes.push(
+			`${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a `
+				+ `configuration file (${formatUnanalyzedCounts(coverage.counts)}); whatever those files `
+				+ 'contain is absent from this report. The step log names them.',
+		)
+	}
 	if (externalDiagnostics > 0) {
 		notes.push(
 			`${externalDiagnostics} diagnostic(s) were reported against files outside the corpus `
@@ -127,12 +175,31 @@ export async function run(
 		`analyzed ${analysis.result.analyzedFiles}/${analysis.result.totalFiles} files `
 			+ `(${unanalyzedFiles} not analyzed), cancelled=${analysis.result.cancelled}`,
 	)
+	// Printed whenever anything went unanalyzed, including the single configuration file that is
+	// the normal case: the count on the line above has no other explanation attached to it, and
+	// "1 not analyzed" is exactly the reading this breakdown exists to replace.
+	if (coverage.unanalyzed.length > 0) {
+		reporter.log(`not analyzed by reason (${formatUnanalyzedCounts(coverage.counts)}):`)
+		for (const line of formatUnanalyzedFiles(coverage.unanalyzed, MAX_LOGGED_UNANALYZED_URIS)) {
+			reporter.log(line)
+		}
+	}
 	reporter.log(
 		`errors ${severities[1]} (new ${comparison.newCount}, known ${comparison.knownCount}), `
 			+ `warnings ${severities[2]}, information ${severities[3]}, hints ${severities[4]}`,
 	)
 
-	return finish({ reporter, inputs, env, analysis, findings, comparison, problems, notes })
+	return finish({
+		reporter,
+		inputs,
+		env,
+		analysis,
+		coverage,
+		findings,
+		comparison,
+		problems,
+		notes,
+	})
 }
 
 interface FinishOptions {
@@ -140,6 +207,8 @@ interface FinishOptions {
 	inputs: Inputs
 	env: NodeJS.ProcessEnv
 	analysis: AnalysisRun | undefined
+	/** Undefined when there was no analysis to break down. */
+	coverage: Coverage | undefined
 	findings: readonly Finding[]
 	comparison: Comparison
 	problems: readonly string[]
@@ -151,7 +220,7 @@ interface FinishOptions {
  * written leaves whoever has to fix it with a red run and no diagnostics.
  */
 async function finish(options: FinishOptions): Promise<Outcome> {
-	const { reporter, inputs, env, analysis, findings, comparison } = options
+	const { reporter, inputs, env, analysis, coverage, findings, comparison } = options
 	const severities = countBySeverity(findings)
 	const totalFiles = analysis?.result.totalFiles ?? 0
 	const analyzedFiles = analysis?.result.analyzedFiles ?? 0
@@ -189,6 +258,15 @@ async function finish(options: FinishOptions): Promise<Outcome> {
 		{ label: 'Hints', value: String(severities[4]) },
 		{ label: 'Files analyzed', value: `${analyzedFiles} / ${totalFiles}` },
 		{ label: 'Files not analyzed', value: String(unanalyzedFiles) },
+		// The count above split by reason: four rows regardless of corpus size, and the whole of
+		// what the summary says about the subject. The URIs stay in the step log and the JSON
+		// report, where there is no 1 MiB budget to spend on them.
+		...(coverage
+			? UNANALYZED_REASONS.map((reason) => ({
+				label: `Not analyzed: ${reason}`,
+				value: String(coverage.counts[reason]),
+			}))
+			: []),
 		{ label: 'Duration', value: `${(durationMs / 1000).toFixed(1)} s` },
 		{ label: 'Engine', value: __ENGINE_SHA__ },
 	]
@@ -480,7 +558,7 @@ function writeJsonReport(
 	outcome: Outcome,
 	emissionFailures: readonly string[],
 ): void {
-	const { inputs, analysis, findings, comparison } = options
+	const { inputs, analysis, coverage, findings, comparison } = options
 	if (!inputs.jsonReportPath) {
 		return
 	}
@@ -506,6 +584,24 @@ function writeJsonReport(
 			publishedUris: analysis?.publishedUris ?? 0,
 			events: analysis?.events ?? 0,
 		},
+		// `null` rather than an empty breakdown when there was no analysis: zero unanalyzed files
+		// and no idea how many there were are different answers, and a reader that cannot tell them
+		// apart would report a run that never started as fully covered.
+		coverage: coverage
+			? {
+				reconciled: coverage.reconciled,
+				discrepancies: coverage.discrepancies,
+				analyzed: coverage.analyzed,
+				counts: coverage.counts,
+				unanalyzed: coverage.unanalyzed.slice(0, MAX_REPORTED_UNANALYZED_URIS),
+				// Named rather than left to be inferred from a truncated array, which is the kind of
+				// silent shortfall this report exists to avoid.
+				unanalyzedOmitted: Math.max(
+					0,
+					coverage.unanalyzed.length - MAX_REPORTED_UNANALYZED_URIS,
+				),
+			}
+			: null,
 		timings: analysis?.timings ?? { initMs: 0, readyMs: 0, analyzeMs: 0, totalMs: 0 },
 		counts: {
 			errors: severities[1],

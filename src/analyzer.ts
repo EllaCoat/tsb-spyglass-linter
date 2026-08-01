@@ -161,6 +161,13 @@ export interface AnalysisRun {
 	publishedUris: number
 	/** How many `documentErrored` events were seen; a URI can publish more than once. */
 	events: number
+	/**
+	 * The file list the analysis walked, rebuilt here because the engine reports only its length.
+	 * Empty when the analysis never got as far as listing it.
+	 */
+	corpusFiles: readonly string[]
+	/** The last outcome each URI published while `analyzeProject()` was running. */
+	analyzePublishes: ReadonlyMap<string, PublishedDocument['checkOutcome']>
 }
 
 export interface AnalyzeOptions {
@@ -230,12 +237,27 @@ export async function analyzeCorpus(options: AnalyzeOptions): Promise<AnalysisRu
 	 * final state is that file's outcome.
 	 */
 	const byUri = new Map<string, PublishedDocument>()
+	/**
+	 * The same thing narrowed to the analysis pass, and the only record a coverage decision may
+	 * read.
+	 *
+	 * `byUri` cannot answer "was this file published by the analysis", because it starts collecting
+	 * before `ready()` for the reason given below. A file the analysis never reached keeps whatever
+	 * `ready()` staged for it, and reading that as a publish makes an unanalyzed file invisible —
+	 * the one thing the coverage breakdown exists to prevent. Both records are kept because they
+	 * answer different questions: `byUri` is asked for diagnostics, this one for coverage.
+	 */
+	const analyzePublishes = new Map<string, PublishedDocument['checkOutcome']>()
 	let collecting = false
+	let analyzing = false
 	let events = 0
 
 	service.project.on('documentErrored', ({ errors, uri, checkOutcome }) => {
 		if (!collecting) {
 			return
+		}
+		if (analyzing) {
+			analyzePublishes.set(uri, checkOutcome)
 		}
 		events += 1
 		byUri.set(uri, {
@@ -259,6 +281,7 @@ export async function analyzeCorpus(options: AnalyzeOptions): Promise<AnalysisRu
 
 	const tStart = Date.now()
 	let result: core.AnalyzeProjectResult
+	let corpusFiles: readonly string[] = []
 	let initMs = 0
 	let readyMs = 0
 	let analyzeMs = 0
@@ -281,9 +304,19 @@ export async function analyzeCorpus(options: AnalyzeOptions): Promise<AnalysisRu
 		const analyzeOptions: core.AnalyzeProjectOptions = options.onProgress
 			? { onProgress: options.onProgress }
 			: {}
+		// Listed after `ready()`, which is what populates the watched files, and before the
+		// analysis, which is where the engine lists the same files for itself. Nothing runs in
+		// between, so the two lists are the same list — and `buildCoverage` compares their lengths
+		// rather than trusting that.
+		corpusFiles = listCorpusFiles(service.project)
+		analyzing = true
 		result = await service.project.analyzeProject(analyzeOptions)
 		analyzeMs = Date.now() - tAnalyze
 	} finally {
+		// Cleared before the teardown below, and on the throwing path too: a publish made while the
+		// project is closing belongs to neither record, and one reaching `analyzePublishes` would
+		// restate a file's outcome after the analysis that produced it has ended.
+		analyzing = false
 		collecting = false
 		try {
 			await service.project.close()
@@ -303,5 +336,34 @@ export async function analyzeCorpus(options: AnalyzeOptions): Promise<AnalysisRu
 		timings: { initMs, readyMs, analyzeMs, totalMs: Date.now() - tStart },
 		publishedUris: byUri.size,
 		events,
+		corpusFiles,
+		analyzePublishes,
 	}
 }
+
+/**
+ * The files `analyzeProject()` is about to walk.
+ *
+ * A transcription of the engine's own expression (`Project#analyzeProject`), down to the sort,
+ * because the engine returns that list's length and never the list. Every API it touches is public,
+ * so the corpus is described twice rather than the engine being changed to hand its list over — and
+ * a run reconciles the two counts before reporting anything derived from this one.
+ */
+function listCorpusFiles(project: core.Project): string[] {
+	return [...new Set(project.getTrackedFiles().map((uri) => project.normalizeUri(uri)))]
+		.filter((uri) =>
+			project.projectRoots.some((root) => core.fileUtil.isSubUriOf(uri, root))
+			&& !project.shouldExclude(uri)
+		)
+		.sort(project.meta.uriSorter)
+}
+
+/**
+ * Whether a URI is one of the engine's configuration files.
+ *
+ * Exposed from here so that `coverage.ts` can classify one without importing the engine: that
+ * module is loaded directly by its unit tests, where `@spyglassmc/*` does not resolve. The engine
+ * declares the method with an explicit `this: void`, so detaching it from the class is supported
+ * rather than merely working today.
+ */
+export const isConfigFileUri: (uri: string) => boolean = core.ConfigService.isConfigFile
