@@ -143,10 +143,11 @@ export async function run(
 				+ 'were not recorded in a baseline candidate.',
 		)
 	}
-	// Independent of the allowance, and that is the point of it. The allowance is a single number
-	// that a configuration file already consumes on most corpora, so a file that went unchecked for
-	// any other reason fits inside it without being mentioned anywhere. This note is what makes the
-	// remainder visible while the verdict stays unchanged.
+	// A configuration file going unanalyzed is what a healthy run of a project that has one reports,
+	// every time, so the count on its own says nothing. Separating the rest of the reasons out is
+	// what makes a file that went unchecked for a reason worth reading about visible at all — while
+	// the verdict stays unchanged, because an unanalyzed file is something to report, not something
+	// to fail on.
 	const unexpectedUnanalyzed = coverage.unanalyzed.filter((file) => file.reason !== 'config-file')
 	if (unexpectedUnanalyzed.length > 0) {
 		notes.push(

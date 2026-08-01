@@ -68,7 +68,12 @@ function version1Baseline(): Record<string, unknown> {
 	}
 }
 
-describe('loadBaseline against an older schema', () => {
+const REGENERATE_ADVICE =
+	'regenerate it with mode: write-baseline-candidate, review the candidate, and adopt it as the '
+	+ 'baseline'
+const UPGRADE_ADVICE = 'update this action to a version that reads it'
+
+describe('loadBaseline against a version it does not read', () => {
 	test('rejects a version 1 file and says how to replace it', () => {
 		const load = loadRaw(version1Baseline())
 
@@ -76,27 +81,62 @@ describe('loadBaseline against an older schema', () => {
 		assert.equal(
 			reasonOf(load),
 			`has schemaVersion 1, but this action reads version ${BASELINE_SCHEMA_VERSION}; `
-				+ 'regenerate it with mode: write-baseline-candidate, review the candidate, and adopt '
-				+ 'it as the baseline',
+				+ REGENERATE_ADVICE,
 		)
 	})
 
-	// Version 1 is not readable as version 2 with the version number swapped, but not because
-	// anything rejects the leftover section: the entries are all version 2 reads, and a hand-edited
-	// file therefore loads. Stated as a test so that the permissiveness is a decision on record —
-	// an unknown key is not evidence of anything, and the schema version is what the reader trusts.
+	// Regenerating from here would replace a file written by something that knows more about the
+	// format than this reader does, on the advice of the reader that could not read it.
+	test('tells a reader older than the file to update itself, not to overwrite it', () => {
+		const load = loadRaw(currentBaseline({ schemaVersion: BASELINE_SCHEMA_VERSION + 1 }))
+
+		assert.equal(load.kind, 'invalid')
+		assert.equal(
+			reasonOf(load),
+			`has schemaVersion ${BASELINE_SCHEMA_VERSION + 1}, but this action reads version `
+				+ `${BASELINE_SCHEMA_VERSION}; ${UPGRADE_ADVICE}`,
+		)
+	})
+
+	test('splits the same two ways on the fingerprint version', () => {
+		const newer = loadRaw(currentBaseline({ fingerprintVersion: FINGERPRINT_VERSION + 1 }))
+		assert.equal(
+			reasonOf(newer),
+			`was written with fingerprint version ${FINGERPRINT_VERSION + 1}, but this action `
+				+ `computes version ${FINGERPRINT_VERSION}; ${UPGRADE_ADVICE}`,
+		)
+
+		const older = loadRaw(currentBaseline({ fingerprintVersion: FINGERPRINT_VERSION - 1 }))
+		assert.equal(
+			reasonOf(older),
+			`was written with fingerprint version ${FINGERPRINT_VERSION - 1}, but this action `
+				+ `computes version ${FINGERPRINT_VERSION}; ${REGENERATE_ADVICE}`,
+		)
+	})
+
+	// Not a version this action ever wrote, so there is nothing newer in it to preserve.
+	test('treats a version that is not a number as the older case', () => {
+		for (const schemaVersion of [undefined, null, 'two', true]) {
+			const load = loadRaw(currentBaseline({ schemaVersion }))
+
+			assert.equal(load.kind, 'invalid')
+			assert.match(
+				reasonOf(load),
+				/regenerate it with mode: write-baseline-candidate/,
+				`expected ${JSON.stringify(schemaVersion)} to be treated as older`,
+			)
+		}
+	})
+
+	// Version 1 is readable as version 2 with the version number swapped, because nothing rejects
+	// the leftover section: the entries are all version 2 reads. Stated as a test so that the
+	// permissiveness is a decision on record — an unknown key is not evidence of anything, and the
+	// schema version is what the reader trusts.
 	test('accepts a version 1 file whose section is left in place and version corrected', () => {
 		const load = loadRaw({ ...version1Baseline(), schemaVersion: BASELINE_SCHEMA_VERSION })
 
 		assert.equal(load.kind, 'ok')
 		assert.deepEqual(load.kind === 'ok' ? load.baseline.entries : undefined, [])
-	})
-
-	test('says how to replace a file whose fingerprint version moved as well', () => {
-		const load = loadRaw(currentBaseline({ fingerprintVersion: FINGERPRINT_VERSION + 1 }))
-
-		assert.equal(load.kind, 'invalid')
-		assert.match(reasonOf(load), /regenerate it with mode: write-baseline-candidate/)
 	})
 })
 
@@ -229,13 +269,43 @@ describe('loadBaseline against the current schema', () => {
 })
 
 describe('a baseline this action wrote', () => {
-	test('round-trips through the reader', () => {
-		const file = tempFile()
-		const built = buildBaseline({
+	/**
+	 * Everything the writer is allowed to put at the top level. Checked as a set rather than for
+	 * the absence of any particular key: what version 2 removed is a section, and the reason to
+	 * pin the shape is that a later change must not put a second one back. A round trip cannot
+	 * say that — the writer and the reader agreeing on a field neither should have is exactly what
+	 * a round trip looks like when it passes.
+	 */
+	const ALLOWED_KEYS = ['schemaVersion', 'fingerprintVersion', 'engineSha', 'generatedAt', 'entries']
+
+	function build(): ReturnType<typeof buildBaseline> {
+		return buildBaseline({
 			errors: [],
 			engineSha: 'abc',
 			now: new Date('2026-08-01T00:00:00.000Z'),
 		})
+	}
+
+	test('builds an object with no fields beyond the ones the schema names', () => {
+		assert.deepEqual(Object.keys(build()).sort(), [...ALLOWED_KEYS].sort())
+	})
+
+	test('writes a file with those fields and the leading comment, and nothing else', () => {
+		const file = tempFile()
+		writeBaseline(file, build())
+
+		const written: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+		assert.ok(written !== null && typeof written === 'object' && !Array.isArray(written))
+		assert.deepEqual(
+			Object.keys(written as Record<string, unknown>).sort(),
+			// The `//` key is the note the file carries for whoever opens it.
+			['//', ...ALLOWED_KEYS].sort(),
+		)
+	})
+
+	test('round-trips through the reader', () => {
+		const file = tempFile()
+		const built = build()
 		writeBaseline(file, built)
 
 		assert.equal(built.schemaVersion, BASELINE_SCHEMA_VERSION)

@@ -76,7 +76,8 @@ a fraction of the real errors and hide the rest for good. That covers:
 ## Baseline
 
 The baseline is a list of the errors a corpus already has, so that the action can be adopted
-without fixing them first. Nothing else is in the file.
+without fixing them first. That list is the only thing about your corpus the file records; the rest
+of it is the metadata described at the end of this section.
 
 Run the action once with `mode: write-baseline-candidate`, review the candidate it writes to
 `<baseline-path>.candidate.json`, and commit it as the baseline. The candidate is never written
@@ -93,8 +94,10 @@ trimmed. They never fail a run — an error that was fixed is not a reason to go
 
 The engine commit the baseline was recorded with is stored for diagnosis, but a different engine
 does not invalidate the file; discarding every entry on an engine bump would defeat the purpose.
-The file does state its own schema version, and one written by an older version of this action is
-rejected rather than migrated: regenerate it the same way it was made in the first place.
+The file does state its own schema version, and one this action cannot read is rejected rather than
+migrated. Which way the mismatch goes decides what to do about it: an older file is replaced by
+regenerating it the same way it was made in the first place, and a newer one means the action is
+the part that needs updating.
 
 ## Development
 
