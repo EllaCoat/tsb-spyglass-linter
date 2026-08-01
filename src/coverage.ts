@@ -39,6 +39,12 @@ export type UnanalyzedReason =
 	/** Bound, but no checker result was ever attached to the node. */
 	| 'check-not-run'
 
+/**
+ * How many URIs a discrepancy about unrecognized outcomes names before the rest become a count.
+ * Those files are absent from the breakdown, so this message is the only place they are named.
+ */
+const MAX_NAMED_UNRECOGNIZED_OUTCOMES = 3
+
 /** Fixed rendering order, so that two runs describe the same corpus in the same words. */
 export const UNANALYZED_REASONS: readonly UnanalyzedReason[] = [
 	'config-file',
@@ -97,10 +103,30 @@ export interface Coverage {
  * carries the result to a listener derives its `checkOutcome` from the same node: `failed` when the
  * checker threw, `complete` when it left results behind, `not-run` otherwise. So a corpus file
  * either published `complete` during the analysis — and is one of `analyzedFiles` — or it did not,
- * and the reason it did not is one of the four above. The identities checked at the end are what
- * turns "as it stands" into something the run verifies rather than assumes: the engine is a pinned
- * submodule, and a bump that changes where the counts come from has to fail loudly instead of
- * shifting files into a category that no longer means what it says.
+ * and the reason it did not is one of the four above.
+ *
+ * ### What the identities at the end check, and what they do not
+ *
+ * They compare three counts against the three the engine returned. Passing them means the rebuilt
+ * file list has the same *length* as the one the analysis walked, that as many files completed
+ * their check as the engine counted, and that the breakdown accounts for exactly the difference
+ * between the two. A publish this classification has no reason for is caught as well, since it is
+ * left out of the breakdown rather than filed under a reason that would misdescribe it.
+ *
+ * **They do not establish that the two file lists hold the same URIs.** `analyzeProject` returns
+ * the length of its list and never the list itself, so there is nothing to compare a set against;
+ * two lists of equal length whose completed and uncompleted files also happen to split the same way
+ * would reconcile while every URI named below is the wrong one. Nothing here would notice.
+ *
+ * What rules that out is not checked but assumed, and the assumption is narrow enough to state.
+ * `analyzer.ts` rebuilds the list from the project between `ready()` and `analyzeProject()`, with
+ * nothing in between that could change it, and this action installs a `StaticFileWatcher` whose set
+ * of files is fixed once `ready()` has enumerated it. The two snapshots are therefore the same
+ * snapshot. A watcher that reacted to file changes, an engine that listed its files by a different
+ * rule than the expression `listCorpusFiles` transcribes, or a second lifecycle operation between
+ * the two calls would each break that, and would do so silently — counts that still agree while the
+ * URIs have drifted. The reason those are acceptable risks is that all three are changes to this
+ * repository or to a pinned submodule, and none of them is something a corpus can trigger.
  */
 export function buildCoverage(input: CoverageInput): Coverage {
 	const counts: UnanalyzedCounts = {
@@ -110,25 +136,49 @@ export function buildCoverage(input: CoverageInput): Coverage {
 		'check-not-run': 0,
 	}
 	const unanalyzed: UnanalyzedFile[] = []
+	/** URIs whose publish carried something this classification has no reason for. */
+	const unrecognized: { uri: string; outcome: string }[] = []
 	let analyzed = 0
 
 	for (const uri of input.corpusFiles) {
 		const outcome = input.analyzePublishes.get(uri)
-		if (outcome === 'complete') {
-			analyzed += 1
-			continue
+		let reason: UnanalyzedReason
+		switch (outcome) {
+			case 'complete':
+				analyzed += 1
+				continue
+			case 'failed':
+				reason = 'checker-failed'
+				break
+			case 'not-run':
+				reason = 'check-not-run'
+				break
+			case undefined:
+				// Being a configuration file is a refinement of never having been published, and it
+				// is only reached once the publish record has been consulted. Checked first, it
+				// would file a configuration file whose checker threw under the one reason that
+				// means "nothing is wrong here" — the precise substitution this breakdown exists to
+				// make impossible.
+				reason = input.isConfigFile(uri) ? 'config-file' : 'never-published'
+				break
+			default: {
+				// A `switch` with this branch rather than a chain of comparisons, so that an engine
+				// which grows a fifth outcome is a type error here instead of a file quietly filed
+				// under whichever reason the chain ended on. The assignment below is what enforces
+				// that: it only compiles while every member of the union is handled above.
+				//
+				// The branch still does something at runtime, because the type is not the thing
+				// that changes first. The engine is a pinned submodule and this union is a
+				// transcription of its event; a bump that adds an outcome without this file
+				// following would otherwise land a value no case matches, and the arm that caught
+				// it would report a wrong reason with the counts still adding up. Left out of the
+				// breakdown and named as a discrepancy instead — a misdescribed file is worse than
+				// an admittedly undescribed one.
+				const unhandled: never = outcome
+				unrecognized.push({ uri, outcome: String(unhandled) })
+				continue
+			}
 		}
-		const reason: UnanalyzedReason = outcome === 'failed'
-			? 'checker-failed'
-			: outcome === 'not-run'
-			? 'check-not-run'
-			// Being a configuration file is a refinement of never having been published, and it is
-			// only reached once the publish record has been consulted. Checked first, it would file
-			// a configuration file whose checker threw under the one reason that means "nothing is
-			// wrong here" — the precise substitution this breakdown exists to make impossible.
-			: input.isConfigFile(uri)
-			? 'config-file'
-			: 'never-published'
 		counts[reason] += 1
 		unanalyzed.push({ uri, reason })
 	}
@@ -137,7 +187,24 @@ export function buildCoverage(input: CoverageInput): Coverage {
 	// the classification agree, which is the case where none of this matters; when they disagree,
 	// checking them apart is what says whether the file list was rebuilt differently, whether the
 	// completed checks were counted differently, or whether the remainder simply does not add up.
+	//
+	// They compare counts, and only counts. What that covers and what it does not is spelled out on
+	// this function.
 	const discrepancies: string[] = []
+	if (unrecognized.length > 0) {
+		// First, because it explains the identities that are about to fail as a consequence: a file
+		// left out of the breakdown makes the remainder come up short.
+		const named = unrecognized
+			.slice(0, MAX_NAMED_UNRECOGNIZED_OUTCOMES)
+			.map(({ uri, outcome }) => `${uri} (${outcome})`)
+		if (unrecognized.length > named.length) {
+			named.push(`and ${unrecognized.length - named.length} more`)
+		}
+		discrepancies.push(
+			`${unrecognized.length} file(s) published a check outcome this action does not `
+				+ `recognize, so no reason could be assigned to them: ${named.join(', ')}`,
+		)
+	}
 	if (input.corpusFiles.length !== input.totalFiles) {
 		discrepancies.push(
 			`the corpus file list was rebuilt as ${input.corpusFiles.length} file(s), but the engine `

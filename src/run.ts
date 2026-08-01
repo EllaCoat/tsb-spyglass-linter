@@ -153,8 +153,10 @@ export async function run(
 	if (unexpectedUnanalyzed.length > 0) {
 		notes.push(
 			`${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a `
-				+ `configuration file (${formatUnanalyzedCounts(coverage.counts)}); whatever those files `
-				+ `contain is absent from this report. The step log names up to `
+				+ 'configuration file; some or all of their diagnostics are missing from this report — '
+				+ 'a file whose checker threw published a subset of its own, and one that was never '
+				+ 'checked published none. The full breakdown, configuration file included, is '
+				+ `${formatUnanalyzedCounts(coverage.counts)}. The step log names up to `
 				+ `${MAX_LOGGED_UNANALYZED_URIS} of them, and the JSON report up to `
 				+ `${MAX_REPORTED_UNANALYZED_URIS}.`,
 		)

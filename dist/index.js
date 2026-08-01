@@ -62871,6 +62871,7 @@ function compareToBaseline(errors, baseline) {
 }
 
 // src/coverage.ts
+var MAX_NAMED_UNRECOGNIZED_OUTCOMES = 3;
 var UNANALYZED_REASONS = [
   "config-file",
   "never-published",
@@ -62885,18 +62886,43 @@ function buildCoverage(input) {
     "check-not-run": 0
   };
   const unanalyzed = [];
+  const unrecognized = [];
   let analyzed = 0;
   for (const uri of input.corpusFiles) {
     const outcome = input.analyzePublishes.get(uri);
-    if (outcome === "complete") {
-      analyzed += 1;
-      continue;
+    let reason;
+    switch (outcome) {
+      case "complete":
+        analyzed += 1;
+        continue;
+      case "failed":
+        reason = "checker-failed";
+        break;
+      case "not-run":
+        reason = "check-not-run";
+        break;
+      case void 0:
+        reason = input.isConfigFile(uri) ? "config-file" : "never-published";
+        break;
+      default: {
+        const unhandled = outcome;
+        unrecognized.push({ uri, outcome: String(unhandled) });
+        continue;
+      }
     }
-    const reason = outcome === "failed" ? "checker-failed" : outcome === "not-run" ? "check-not-run" : input.isConfigFile(uri) ? "config-file" : "never-published";
     counts[reason] += 1;
     unanalyzed.push({ uri, reason });
   }
   const discrepancies = [];
+  if (unrecognized.length > 0) {
+    const named = unrecognized.slice(0, MAX_NAMED_UNRECOGNIZED_OUTCOMES).map(({ uri, outcome }) => `${uri} (${outcome})`);
+    if (unrecognized.length > named.length) {
+      named.push(`and ${unrecognized.length - named.length} more`);
+    }
+    discrepancies.push(
+      `${unrecognized.length} file(s) published a check outcome this action does not recognize, so no reason could be assigned to them: ${named.join(", ")}`
+    );
+  }
   if (input.corpusFiles.length !== input.totalFiles) {
     discrepancies.push(
       `the corpus file list was rebuilt as ${input.corpusFiles.length} file(s), but the engine reported ${input.totalFiles}; the unanalyzed breakdown is describing a different set of files than the analysis walked`
@@ -63112,7 +63138,7 @@ async function run(inputs, reporter, env2) {
   const unexpectedUnanalyzed = coverage.unanalyzed.filter((file9) => file9.reason !== "config-file");
   if (unexpectedUnanalyzed.length > 0) {
     notes.push(
-      `${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a configuration file (${formatUnanalyzedCounts(coverage.counts)}); whatever those files contain is absent from this report. The step log names up to ${MAX_LOGGED_UNANALYZED_URIS} of them, and the JSON report up to ${MAX_REPORTED_UNANALYZED_URIS}.`
+      `${unexpectedUnanalyzed.length} file(s) were not analyzed for a reason other than being a configuration file; some or all of their diagnostics are missing from this report \u2014 a file whose checker threw published a subset of its own, and one that was never checked published none. The full breakdown, configuration file included, is ${formatUnanalyzedCounts(coverage.counts)}. The step log names up to ${MAX_LOGGED_UNANALYZED_URIS} of them, and the JSON report up to ${MAX_REPORTED_UNANALYZED_URIS}.`
     );
   }
   if (externalDiagnostics > 0) {

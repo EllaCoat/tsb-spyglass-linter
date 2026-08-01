@@ -127,6 +127,74 @@ describe('buildCoverage classification', () => {
 	})
 })
 
+/**
+ * An engine that grows a fifth check outcome is a type error in `coverage.ts` as long as
+ * `CheckOutcome` follows it. The dangerous bump is the one where it does not: the union is a
+ * transcription of the engine's event, so a value no case matches can reach a run that type-checks
+ * clean. The cast below is that state, which is why it has to go through `unknown`.
+ */
+describe('buildCoverage against an outcome it does not recognize', () => {
+	const UNRECOGNIZED = 'skipped' as unknown as CheckOutcome
+
+	test('leaves the file out of the breakdown and reports it as a discrepancy', () => {
+		const coverage = coverageOf([
+			[`${ROOT}data/complete.mcfunction`, 'complete'],
+			[`${ROOT}data/strange.mcfunction`, UNRECOGNIZED],
+		], { totalFiles: 2, analyzedFiles: 1 })
+
+		// Not filed under any reason: every count is zero and the listing is empty, so nothing in
+		// the report describes this file at all.
+		assert.deepEqual(coverage.unanalyzed, [])
+		assert.deepEqual(coverage.counts, {
+			'config-file': 0,
+			'never-published': 0,
+			'checker-failed': 0,
+			'check-not-run': 0,
+		})
+		assert.equal(coverage.analyzed, 1)
+
+		assert.equal(coverage.reconciled, false)
+		assert.match(
+			coverage.discrepancies[0] ?? '',
+			/1 file\(s\) published a check outcome this action does not recognize/,
+		)
+		assert.match(coverage.discrepancies[0] ?? '', /data\/strange\.mcfunction \(skipped\)/)
+		// The file it could not classify is missing from the remainder as well, which the third
+		// identity catches on its own.
+		assert.match(
+			coverage.discrepancies.join('\n'),
+			/the unanalyzed breakdown accounts for 0 file\(s\), but the engine left 1 unanalyzed/,
+		)
+	})
+
+	test('fails the run in every mode', () => {
+		const coverage = coverageOf([[`${ROOT}data/strange.mcfunction`, UNRECOGNIZED]], {
+			totalFiles: 1,
+			analyzedFiles: 0,
+		})
+
+		for (const mode of ['check', 'write-baseline-candidate', 'shadow'] as const) {
+			const outcome = decideOutcome({
+				mode,
+				newErrors: 0,
+				infrastructureProblems: coverage.discrepancies,
+			})
+			assert.equal(outcome.kind, 'infrastructure-failure')
+		}
+	})
+
+	test('names a bounded number of the files and counts the rest', () => {
+		const entries: Entry[] = Array.from(
+			{ length: 5 },
+			(_, i) => [`${ROOT}data/${i}.mcfunction`, UNRECOGNIZED] as const,
+		)
+		const coverage = coverageOf(entries, { totalFiles: 5, analyzedFiles: 0 })
+
+		assert.match(coverage.discrepancies[0] ?? '', /^5 file\(s\) published a check outcome/)
+		assert.match(coverage.discrepancies[0] ?? '', /and 2 more$/)
+	})
+})
+
 describe('buildCoverage against a publish record scoped to ready()', () => {
 	const READY_ONLY = `${ROOT}data/only-ready-published.mcfunction`
 	const entries: readonly Entry[] = [
